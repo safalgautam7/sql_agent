@@ -1,0 +1,60 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.sessions.json
+.home/
+
+
+# ==========================================
+# Secrets & Environment Variables
+# ==========================================
+.env
+.env.*
+!.env.example
+
+# ==========================================
+# Claude Agent & Claude Code Local Files
+# ==========================================
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+
+# ==========================================
+# Agent Logs, Sessions & Local Databases
+# ==========================================
+*.log
+logs/
+*.sqlite
+*.db
+
+# ==========================================
+# Python (for claude-agent-sdk-python)
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# ==========================================
+# Node.js / TypeScript (for @anthropic-ai/claude-agent-sdk)
+# ==========================================
+node_modules/
+dist/
+.npm/
+*.tsbuildinfo
+
+# ==========================================
+# OS & IDE Clutter
+# ==========================================
+.DS_Store
+.vscode/
+.idea/
+*.swp
