@@ -3,11 +3,13 @@
 import os
 from collections.abc import AsyncIterator
 
-from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ResultMessage, query
+from claude_agent_sdk import (
+    AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, TextBlock,
+)
 
 from agent.prompts import SYSTEM_PROMPT
-from agent.reply import SqlReply
-from app.contract import Answer
+from agent.tools import TOOL_NAME, create_tools
+from app.contract import Answer, Usage
 
 CREDENTIALS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 
@@ -23,9 +25,8 @@ def _check_credentials() -> bool:
         
 
 async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer]:
-    """Write SQL without executing it and yield the formatted final answer."""
+    """Let Claude query through the local tool and answer from warehouse rows."""
     turn = Answer()
-    out = SqlReply()
     if not _check_credentials():
         yield Answer(text="No Claude credential found. Set ANTHROPIC_API_KEY or "
                           "CLAUDE_CODE_OAUTH_TOKEN in `.env`.")
@@ -34,34 +35,56 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
     options = ClaudeAgentOptions(
         system_prompt=SYSTEM_PROMPT,
         model=os.environ.get("CLAUDE_MODEL") or None,  # unset: the SDK's default model
-        tools=[],  # chat only: no file, shell or web tools
+        tools=[],  # no built-in file, shell or web tools
+        mcp_servers={"warehouse": create_tools(turn)},
+        allowed_tools=[TOOL_NAME],
         permission_mode="dontAsk",
         strict_mcp_config=True,  # no MCP servers from local config
         setting_sources=[],  # ignore local Claude settings and CLAUDE.md
         max_budget_usd=0.50,
-        output_format={"type": "json_schema", "schema": SqlReply.model_json_schema()},
+        max_turns=8,
+        output_format=None,
     )
 
     failed = False
+    authentication_failed = False
+    completed = False
+    text = ""
     try:
-        # Read the stream to the end; leaving the loop early can break SDK cleanup.
-        async for message in query(prompt=question, options=options):
-            if isinstance(message, AssistantMessage):
-                if message.error:
-                    failed = True
-            elif isinstance(message, ResultMessage):
-                if message.is_error:
-                    failed = True
-                elif message.structured_output is not None:
-                    out = SqlReply.model_validate(message.structured_output)
+        # SDK-hosted tools need the client's bidirectional control connection.
+        # One session contains query calls, returned rows/errors and the final reply.
+        async with ClaudeSDKClient(options=options) as client:
+            await client.query(question)
+            async for message in client.receive_response():
+                if isinstance(message, AssistantMessage):
+                    if message.error:
+                        failed = True
+                        authentication_failed |= message.error == "authentication_failed"
+                        print(f"Claude assistant error: {message.error}", flush=True)
+                    # Replace planning text with the latest assistant response.
+                    text = "".join(b.text for b in message.content if isinstance(b, TextBlock))
+                elif isinstance(message, ResultMessage):
+                    completed = True
+                    failed = failed or message.is_error
+                    if message.is_error:
+                        print(f"Claude result error ({message.subtype}): {message.errors}", flush=True)
+                    if message.result:
+                        text = message.result
+                    turn.usage = Usage(
+                        input_tokens=(message.usage or {}).get("input_tokens", 0),
+                        output_tokens=(message.usage or {}).get("output_tokens", 0),
+                        cost_usd=message.total_cost_usd or 0.0,
+                    )
     except Exception as exc:  # show a readable reply instead of crashing the chat
         print(f"Claude request failed: {exc!r}", flush=True)
         failed = True
 
-    if failed:
-        turn.text = "Claude couldn't finish this answer. Check your credential in `.env` and the server logs."
-    elif out.sql:
-        turn.text = f"{out.explanation or ''}\n\n```sql\n{out.sql}\n```".strip()
+    if authentication_failed:
+        turn.text = "Claude authentication failed. Refresh CLAUDE_CODE_OAUTH_TOKEN or set a valid ANTHROPIC_API_KEY in `.env`, then recreate the app container."
+    elif failed or not completed:
+        turn.text = "Claude couldn't finish this answer. Check the server logs and your Claude configuration."
+    elif turn.steps and turn.rows is None:
+        turn.text = "I couldn't obtain a working query within the allowed attempts, so I can't provide a data-backed answer."
     else:
-        turn.text = out.reply or "Claude returned an empty answer. Please try again."
+        turn.text = text or "Claude returned an empty answer. Please try again."
     yield turn
