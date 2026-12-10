@@ -70,6 +70,33 @@ class DatabaseTests(unittest.TestCase):
 
 
 class ToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_result_selection(self):
+        business = "SELECT SUM(units) AS units FROM gold.fact_sales"
+        newer = "SELECT SUM(units) AS units FROM gold.fact_sales WHERE date_key > 20260101"
+        metadata = "SELECT MAX(loaded_at) AS last_load FROM etl.load_runs"
+        metadata_cte = "WITH loads AS (SELECT loaded_at FROM etl.load_runs) SELECT MAX(loaded_at) FROM loads"
+        mixed = "SELECT SUM(units), (SELECT MAX(loaded_at) FROM etl.load_runs) FROM gold.fact_sales"
+        for queries, selected in (
+            ([business, metadata], 0),
+            ([business, metadata_cte], 0),
+            ([business, "SELECT CURRENT_DATE"], 0),
+            ([metadata, business], 1),
+            ([metadata], 0),
+            ([business, newer], 1),
+            ([business, mixed], 1),
+        ):
+            with self.subTest(queries=queries):
+                turn = Answer()
+                handler = local_tool(turn)
+                rows = [[{"result": index}] for index in range(len(queries))]
+                with patch("agent.tools.db.run", side_effect=rows):
+                    for index, sql in enumerate(queries):
+                        result = await handler({"sql": sql})
+                        self.assertEqual(json.loads(result["content"][0]["text"])["rows"], rows[index])
+                self.assertEqual(turn.sql, queries[selected])
+                self.assertEqual(turn.rows, rows[selected])
+                self.assertEqual(len(turn.steps), len(queries))
+
     async def test_error_recovery_and_result_capture(self):
         turn = Answer()
         handler = local_tool(turn)

@@ -66,7 +66,7 @@ flowchart TD
 
 Claude is instructed to answer in one to three sentences using only returned numeric results, state the period, format money in Rs, and display percentages to one decimal place. SQL percentage columns use a `_pct` suffix and values out of 100.
 
-The latest successful query and its rows are stored in `Answer.sql` and `Answer.rows`. Every invocation is recorded in `Answer.steps`, including errors. Final SDK token/cost usage is stored in `Answer.usage`. If all executed queries fail, the application returns a deterministic failure message rather than an unsupported numerical answer.
+The latest successful business-data query and its rows are stored together in `Answer.sql` and `Answer.rows`. Supporting queries that only read `etl.load_runs` (including through CTEs), or reference no physical tables, cannot overwrite an existing business-data result. Until a business-data query succeeds, the latest successful supporting query is displayed instead. Mixed business/metadata queries count as business-data queries. Classification uses the parsed SQL, not model-provided labels. Every invocation and its returned data remain available in `Answer.steps` and are returned to Claude regardless of display selection. Final SDK token/cost usage is stored in `Answer.usage`. If all executed queries fail, the application returns a deterministic failure message rather than an unsupported numerical answer.
 
 Answer grounding and semantic correctness remain prompt-driven: this implementation does not independently verify every sentence against the rows. Float conversion can also lose decimal precision; use decimal strings if exact monetary serialization becomes necessary.
 
@@ -86,4 +86,4 @@ Keep `agent/db.py` as the database adapter. Move the tool wrapper into a separat
 
 - Automated tests pass, including successful data capture and deterministic failure after exhausted attempts.
 - Actual local Postgres/tool checks passed: database error followed by corrected SQL, July 2026 web net sales of Rs 15,393,938.80, a 100-row cap, ISO date conversion, and statement-timeout cancellation.
-- The localhost page and `/api/ask` endpoint are reachable. Full Claude-driven verification is blocked by HTTP 401: the configured OAuth access token has expired. Refresh the token or configure a valid API key and recreate the app container before rerunning manager questions. No successful end-to-end Claude result is claimed here.
+- After credentials were refreshed, live localhost Claude-driven checks passed for July web sales, relative-month sales, department rankings, October regional sales, schema replies and unsupported requests. Follow-up load metadata originally overwrote business results in the panels; result selection now preserves the business query and rows while retaining supporting queries in the steps.

@@ -4,7 +4,9 @@ import asyncio
 import json
 
 import psycopg
+import sqlglot
 from claude_agent_sdk import create_sdk_mcp_server, tool
+from sqlglot import exp
 
 from agent import db
 from app.contract import Answer, Step
@@ -13,9 +15,21 @@ RETRIES = 3  # Total SQL attempts per question, including the first attempt.
 TOOL_NAME = "mcp__warehouse__run_sql"
 
 
+def _is_context_query(sql: str) -> bool:
+    """Recognize validated load-metadata/constant queries, including CTEs.
+
+    Unqualified CTE references are not physical warehouse tables. A query
+    combining load metadata with business tables is a business-data query.
+    """
+    tree = sqlglot.parse_one(sql, read="postgres")
+    tables = {(table.db, table.name) for table in tree.find_all(exp.Table) if table.db}
+    return tables <= {("etl", "load_runs")}
+
+
 def create_tools(turn: Answer):
     """Create isolated per-question tools and capture their activity for the caller."""
     attempts = 0
+    has_business_result = False
 
     @tool(
         "run_sql",
@@ -26,7 +40,7 @@ def create_tools(turn: Answer):
         {"sql": str},
     )
     async def run_sql(args):
-        nonlocal attempts
+        nonlocal attempts, has_business_result
         sql = args["sql"]
         step = Step(tool="run SQL", input=sql, full_input={"sql": sql})
         turn.steps.append(step)
@@ -46,7 +60,11 @@ def create_tools(turn: Answer):
                 })}],
                 "is_error": True,
             }
-        turn.sql, turn.rows = sql, rows
+        context_only = _is_context_query(sql)
+        if not context_only or not has_business_result:
+            turn.sql, turn.rows = sql, rows
+        if not context_only:
+            has_business_result = True
         payload = {"rows": rows, "row_limit": db.ROW_LIMIT,
                    "possibly_truncated": len(rows) == db.ROW_LIMIT}
         step.done(f"Returned {len(rows)} rows", output=payload)
