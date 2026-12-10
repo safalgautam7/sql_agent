@@ -1,6 +1,7 @@
 .git
 .venv
 .env
+.secrets
 .sessions.json
 .decisions.jsonl
 **/__pycache__

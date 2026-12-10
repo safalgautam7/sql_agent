@@ -1,15 +1,35 @@
-"""Answer one question from the chat with Claude."""
+"""Generate SQL, execute it, then answer using warehouse results."""
 
+import asyncio
+import json
 import os
 from collections.abc import AsyncIterator
 
 from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ResultMessage, query
 
-from agent.prompts import SYSTEM_PROMPT
+from agent import db
+from agent.prompts import build_system_prompt
 from agent.reply import SqlReply
 from app.contract import Answer
 
 CREDENTIALS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+RETRIES = 3
+
+
+async def _request(prompt: str, options: ClaudeAgentOptions) -> ResultMessage:
+    """Drain the SDK stream before checking errors so cleanup can finish."""
+    result = None
+    failed = False
+    async for message in query(prompt=prompt, options=options):
+        if isinstance(message, AssistantMessage) and message.error:
+            failed = True
+        elif isinstance(message, ResultMessage):
+            result = message
+            failed = failed or message.is_error
+    if failed or result is None:
+        raise RuntimeError("Claude did not complete the request.")
+    options.resume = result.session_id
+    return result
 
 
 def _check_credentials() -> bool:
@@ -23,16 +43,14 @@ def _check_credentials() -> bool:
         
 
 async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer]:
-    """Write SQL without executing it and yield the formatted final answer."""
+    """Retry failed SQL in the same session, then summarize the returned rows."""
     turn = Answer()
-    out = SqlReply()
     if not _check_credentials():
         yield Answer(text="No Claude credential found. Set ANTHROPIC_API_KEY or "
                           "CLAUDE_CODE_OAUTH_TOKEN in `.env`.")
         return
 
     options = ClaudeAgentOptions(
-        system_prompt=SYSTEM_PROMPT,
         model=os.environ.get("CLAUDE_MODEL") or None,  # unset: the SDK's default model
         tools=[],  # chat only: no file, shell or web tools
         permission_mode="dontAsk",
@@ -42,26 +60,54 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         output_format={"type": "json_schema", "schema": SqlReply.model_json_schema()},
     )
 
-    failed = False
     try:
-        # Read the stream to the end; leaving the loop early can break SDK cleanup.
-        async for message in query(prompt=question, options=options):
-            if isinstance(message, AssistantMessage):
-                if message.error:
-                    failed = True
-            elif isinstance(message, ResultMessage):
-                if message.is_error:
-                    failed = True
-                elif message.structured_output is not None:
-                    out = SqlReply.model_validate(message.structured_output)
+        schema = await asyncio.to_thread(db.schema_context) if db.is_snowflake() else None
+        options.system_prompt = build_system_prompt(schema)
+        prompt = question
+        # Initial attempt plus up to RETRIES repairs.
+        for _ in range(RETRIES + 1):
+            result = await _request(prompt, options)
+            if result.structured_output is None:
+                raise RuntimeError("Claude did not return structured output.")
+            out = SqlReply.model_validate(result.structured_output)
+            if not out.sql:
+                turn.text = out.reply or "Claude returned an empty answer. Please try again."
+                break
+            if not options.resume:
+                raise RuntimeError("Claude did not return a session ID.")
+            try:
+                rows = await asyncio.to_thread(db.run, out.sql)
+            except db.DATABASE_ERRORS as exc:
+                error = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                prompt = (
+                    f"The query failed with this database error:\n{error}\n"
+                    "Fix the SQL for the original question. Return the structured "
+                    "SQL reply again, not a plain-text explanation."
+                )
+                continue
+            turn.sql, turn.rows = out.sql, rows
+            options.output_format = None
+            prompt = (
+                "The query returned these rows (at most 100):\n"
+                f"{json.dumps(rows)}\n"
+                "Answer the original question in one to three sentences, using only "
+                "these numbers. State the period used. Do not invent missing values "
+                "or infer totals from truncated results. Reply in plain text."
+            )
+            result = await _request(prompt, options)
+            turn.text = result.result or ""
+            if not turn.text:
+                raise RuntimeError("Claude returned an empty summary.")
+            break
+        else:
+            turn.text = (
+                f"The query still failed after {RETRIES} retries. "
+                "Please rephrase the question or check the warehouse schema and permissions."
+            )
     except Exception as exc:  # show a readable reply instead of crashing the chat
         print(f"Claude request failed: {exc!r}", flush=True)
-        failed = True
-
-    if failed:
-        turn.text = "Claude couldn't finish this answer. Check your credential in `.env` and the server logs."
-    elif out.sql:
-        turn.text = f"{out.explanation or ''}\n\n```sql\n{out.sql}\n```".strip()
-    else:
-        turn.text = out.reply or "Claude returned an empty answer. Please try again."
+        turn.text = (
+            "Couldn't finish this answer. Check Claude credentials, Snowflake "
+            "connection settings and permissions, and the server logs."
+        )
     yield turn

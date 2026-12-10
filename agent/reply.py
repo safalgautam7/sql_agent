@@ -7,3 +7,4 @@ class SqlReply(BaseModel):
     sql: str | None = None
     explanation: str | None = None
     reply: str | None = None
+

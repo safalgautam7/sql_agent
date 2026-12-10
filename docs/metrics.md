@@ -1,6 +1,12 @@
 # Metric definitions
 
 The business's own definitions, from the Module 3 report requirements. Use these formulas exactly.
+Column names below are logical references from the seeded PostgreSQL example, not
+verified Snowflake identifiers. Map each input to documented `TGT` columns or
+`MART_SALES` view calculations before querying. Do not infer semantics solely from
+a similar column name. If a required input or mapping is missing, explain the
+limitation rather than inventing it. The existence of versioning, customer data,
+or a particular measure in Snowflake is not established by these definitions.
 Each definition sits on one line.
 
 ## Base measures
