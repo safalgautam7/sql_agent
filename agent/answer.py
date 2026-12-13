@@ -10,6 +10,7 @@ from claude_agent_sdk import (
 from agent.prompts import SYSTEM_PROMPT
 from agent.guards import audit, check_question
 from agent.privacy import sanitize
+from agent.reporting import REPORT_WRITER, record_delegation
 from agent.messages import serialize
 from agent.tools import TOOL_NAMES, create_tools
 from app.contract import Answer, Usage
@@ -45,21 +46,24 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
     options = ClaudeAgentOptions(
         system_prompt=SYSTEM_PROMPT,
         model=os.environ.get("CLAUDE_MODEL") or None,  # unset: the SDK's default model
-        tools=[],  # no built-in file, shell or web tools
+        tools=["Agent"],  # only the restricted report-writer capability
+        agents={"report-writer": REPORT_WRITER},
         mcp_servers={"warehouse": create_tools(turn)},
-        allowed_tools=TOOL_NAMES,
+        allowed_tools=[*TOOL_NAMES, "Agent"],
         permission_mode="dontAsk",
         strict_mcp_config=True,  # no MCP servers from local config
         setting_sources=[],  # ignore local Claude settings and CLAUDE.md
         max_budget_usd=0.50,
         max_turns=MAX_TURNS,
         output_format=None,
+        env={"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"},
     )
 
     failed = False
     authentication_failed = False
     completed = False
     text = ""
+    pending = {}
     try:
         # SDK-hosted tools need the client's bidirectional control connection.
         # One session contains query calls, returned rows/errors and the final reply.
@@ -67,6 +71,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
             await client.query(question)
             async for message in client.receive_response():
                 turn.messages.append(sanitize(serialize(message)))
+                record_delegation(turn, message, pending)
                 if isinstance(message, AssistantMessage):
                     if message.error:
                         failed = True
@@ -94,6 +99,8 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         turn.text = "Claude authentication failed. Refresh CLAUDE_CODE_OAUTH_TOKEN or set a valid ANTHROPIC_API_KEY in `.env`, then recreate the app container."
     elif failed or not completed:
         turn.text = "Claude couldn't finish this answer. Check the server logs and your Claude configuration."
+    elif pending or any(step.tool == "delegate" and not step.ok for step in turn.steps):
+        turn.text = "The report writer did not return a completed report. Please retry."
     elif any(step.tool == "run SQL" for step in turn.steps) and turn.rows is None:
         turn.text = "I couldn't obtain a working Gold query within the allowed limits, so I can't provide a data-backed answer."
     else:

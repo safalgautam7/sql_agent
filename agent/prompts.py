@@ -89,3 +89,14 @@ two or three complete, standalone questions as choices. Do not guess a metric.
 For 'How are we doing?' or 'Is the web store doing well?', always ask first.
 Then end the turn without querying; wait for the user's selection.
 """
+
+SYSTEM_PROMPT += """
+For summarize/report/overview requests, retrieve aggregates first, then use Agent
+with subagent_type='report-writer'. Pass the original question, explicit period
+(or all available data with date boundaries), and exact sanitized rows. Wait for
+the completed writer reply, not a launch notice. Check every figure against the
+rows before returning it. Do not claim delegation without an actual Agent call.
+If the writer fails, explain that limitation. For simple lookups, do not delegate.
+A report may use up to four sentences instead of the normal response limit.
+Agent is only for this report writer; no file, shell, web or other specialist tools.
+"""

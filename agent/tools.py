@@ -26,6 +26,19 @@ READ_ONLY = ToolAnnotations(
 )
 
 
+def classify_error(exc):
+    code, state = getattr(exc, "errno", None), str(getattr(exc, "sqlstate", "") or "")
+    if isinstance(exc, ValueError):
+        return "validation", "Use approved tables, explicit non-personal columns and one SELECT."
+    if code == 604 or state == "57014":
+        return "timeout", "Narrow the period or aggregate more; do not repeat the same costly query."
+    if code == 2003 or state == "42501":
+        return "access_or_missing_object", "Check live object names and role grants; do not bypass permissions."
+    if state.startswith("08"):
+        return "connection", "Warehouse connection unavailable; check configuration or retry later."
+    return "database", "Inspect live columns and correct SQL within the failure allowance."
+
+
 def create_tools(turn: Answer):
     """Create isolated counters and tools; successful lookups do not use retries."""
     calls = 0
@@ -56,8 +69,10 @@ def create_tools(turn: Answer):
                     raise
             except (psycopg.Error, SnowflakeError, ValueError) as exc:
                 summary = redact_text((str(exc).splitlines() or [type(exc).__name__])[0])
+                kind, hint = classify_error(exc)
                 payload = {
                     "error": summary,
+                    "kind": kind, "hint": hint,
                     "sql_failures_remaining": max(0, MAX_SQL_FAILURES - sql_failures),
                     "tool_calls_remaining": max(0, MAX_TOOL_CALLS - calls),
                 }

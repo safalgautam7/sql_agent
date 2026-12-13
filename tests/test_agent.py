@@ -346,8 +346,8 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
 
         class Client:
             def __init__(self, options):
-                assert options.tools == []
-                assert options.allowed_tools == TOOL_NAMES
+                assert options.tools == ["Agent"]
+                assert options.allowed_tools == [*TOOL_NAMES, "Agent"]
                 assert options.output_format is None
                 assert options.max_turns == MAX_TURNS
                 assert options.max_budget_usd == 0.50
