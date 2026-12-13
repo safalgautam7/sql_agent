@@ -14,7 +14,8 @@ from claude_agent_sdk import (
 
 from agent import db
 from agent.guards import GuardResult
-from agent.answer import MAX_TURNS, answer
+from agent.answer import answer
+from agent.run_agent import MAX_TURNS
 from agent.messages import serialize
 from agent.prompts import SYSTEM_PROMPT
 from agent.tools import MAX_SQL_FAILURES, MAX_TOOL_CALLS, TOOL_NAMES, create_tools
@@ -285,10 +286,10 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         environment = patch.dict("os.environ", {"AGENT_STATE_DIR": state.name})
         environment.start()
         self.addCleanup(environment.stop)
-        revision = patch("agent.answer.db.data_revision", return_value="fixture-v1")
+        revision = patch("agent.run_agent.db.data_revision", return_value="fixture-v1")
         revision.start()
         self.addCleanup(revision.stop)
-        gate = patch("agent.answer.check_question", new=AsyncMock(return_value=GuardResult()))
+        gate = patch("agent.run_agent.check_question", new=AsyncMock(return_value=GuardResult()))
         gate.start()
         self.addCleanup(gate.stop)
 
@@ -301,12 +302,12 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *args): pass
             async def query(self, question): pass
             async def receive_response(self): yield result_message()
-        with patch("agent.answer._check_credentials", return_value=True), \
-                patch("agent.answer.ClaudeSDKClient", Client):
+        with patch("agent.run_agent._check_credentials", return_value=True), \
+                patch("agent.run_agent.ClaudeSDKClient", Client):
             [turn async for turn in answer("Count", "resume", "owner")]
             [turn async for turn in answer("Same store", "resume", "owner")]
             self.assertEqual(observed, [None, "test"])
-            with patch("agent.answer.db.data_revision", return_value="changed"):
+            with patch("agent.run_agent.db.data_revision", return_value="changed"):
                 turns = [turn async for turn in answer("Count", "resume", "owner")]
             self.assertIsNone(observed[-1])
             self.assertIn("starts fresh", turns[-1].text)
@@ -339,9 +340,9 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
 
         for fails in (False, True):
             with self.subTest(fails=fails), \
-                    patch("agent.answer._check_credentials", return_value=True), \
-                    patch("agent.answer.create_tools", side_effect=local_tools), \
-                    patch("agent.answer.ClaudeSDKClient", Client), \
+                    patch("agent.run_agent._check_credentials", return_value=True), \
+                    patch("agent.run_agent.create_tools", side_effect=local_tools), \
+                    patch("agent.run_agent.ClaudeSDKClient", Client), \
                     patch("agent.tools.db.describe_table", return_value={"tables": ["gold.fact_sales"]}), \
                     patch("agent.tools.db.run", side_effect=ValueError("bad") if fails else None,
                           return_value=[{"units": 12}]):
@@ -355,13 +356,13 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(turns[-1].usage.cost_usd, 0.01)
 
     async def test_missing_credentials(self):
-        with patch("agent.answer._check_credentials", return_value=False):
+        with patch("agent.run_agent._check_credentials", return_value=False):
             turns = [turn async for turn in answer("Sales?", "chat", "user")]
         self.assertIn("No Claude credential", turns[-1].text)
 
     async def test_sdk_failure(self):
-        with patch("agent.answer._check_credentials", return_value=True), \
-                patch("agent.answer.ClaudeSDKClient", side_effect=RuntimeError("SDK unavailable")):
+        with patch("agent.run_agent._check_credentials", return_value=True), \
+                patch("agent.run_agent.ClaudeSDKClient", side_effect=RuntimeError("SDK unavailable")):
             turns = [turn async for turn in answer("Sales?", "chat", "user")]
         self.assertIn("couldn't finish", turns[-1].text)
 
@@ -403,9 +404,9 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
                 for message in messages:
                     yield message
 
-        with patch("agent.answer._check_credentials", return_value=True), \
-                patch("agent.answer.create_tools", side_effect=local_tools), \
-                patch("agent.answer.ClaudeSDKClient", Client), \
+        with patch("agent.run_agent._check_credentials", return_value=True), \
+                patch("agent.run_agent.create_tools", side_effect=local_tools), \
+                patch("agent.run_agent.ClaudeSDKClient", Client), \
                 patch("agent.tools.db.describe_table", return_value={"tables": ["gold.fact_sales"]}):
             turns = [turn async for turn in answer("Which tables?", "chat", "user")]
         turn = turns[-1]

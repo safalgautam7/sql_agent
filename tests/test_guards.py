@@ -43,9 +43,9 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.cost_usd, 0.001)
 
     async def test_refusal_never_runs_main_client(self):
-        with patch("agent.answer._check_credentials", return_value=True), \
-                patch("agent.answer.check_question", new=AsyncMock(return_value=GuardResult("denied"))), \
-                patch("agent.answer.ClaudeSDKClient") as client:
+        with patch("agent.run_agent._check_credentials", return_value=True), \
+                patch("agent.run_agent.check_question", new=AsyncMock(return_value=GuardResult("denied"))), \
+                patch("agent.run_agent.ClaudeSDKClient") as client:
             results = [turn async for turn in answer("delete", "chat", "owner")]
             self.assertEqual(results[-1].blocked, "denied")
             client.assert_not_called()

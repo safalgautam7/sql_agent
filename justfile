@@ -24,3 +24,7 @@ customers:
 # Make a local environment, so your editor knows the packages
 install:
     uv sync
+
+# Ask through the same guards, privacy and session path as the browser
+ask question:
+    docker compose exec app python -m agent.run_agent {{quote(question)}}
