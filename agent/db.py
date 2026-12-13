@@ -56,12 +56,19 @@ ORDER BY c.relname, a.attnum
 """
 
 
+def backend() -> str:
+    name = os.environ.get("WAREHOUSE_BACKEND", "postgres").strip().lower()
+    if name not in {"postgres", "snowflake"}:
+        raise ValueError("WAREHOUSE_BACKEND must be postgres or snowflake.")
+    return name
+
+
 def validate(sql: str) -> set[str]:
     """Reject unsafe SQL before connecting; return physical Gold table names."""
     try:
-        statements = sqlglot.parse(sql, read="postgres")
+        statements = sqlglot.parse(sql, read=backend())
     except sqlglot.errors.ParseError as exc:
-        raise ValueError("SQL could not be parsed as PostgreSQL.") from exc
+        raise ValueError(f"SQL could not be parsed as {backend()}.") from exc
     if len(statements) != 1 or not isinstance(statements[0], (exp.Select, exp.SetOperation)):
         raise ValueError("Only one read-only SELECT query is allowed.")
     tree = statements[0]
@@ -86,8 +93,13 @@ def validate(sql: str) -> set[str]:
                 raise ValueError("Whole-row references are not allowed; select explicit columns.")
         for source in scope.sources.values():
             if isinstance(source, exp.Table):
-                if source.catalog or source.db != "gold" or not isinstance(source.this, exp.Identifier):
+                schema = os.environ.get("SNOWFLAKE_SCHEMA", "GOLD") if backend() == "snowflake" else "gold"
+                if source.catalog or source.db.lower() != schema.lower() or not isinstance(source.this, exp.Identifier):
                     raise ValueError("Use only schema-qualified physical Gold tables (gold.table_name).")
+                if backend() == "snowflake":
+                    for identifier in (source.args.get("db"), source.this):
+                        if identifier.args.get("quoted") and identifier.name != identifier.name.upper():
+                            raise ValueError("Quoted Snowflake table/schema identifiers must be uppercase.")
                 tables.add(source.name)
     if not tables:
         raise ValueError("A data query must read at least one physical Gold table.")
@@ -139,6 +151,9 @@ def _table_name(table: str) -> str:
 
 def describe_table(table: str | None = None) -> dict:
     """Read current physical Gold tables/columns; never return personal columns."""
+    if backend() == "snowflake":
+        from agent import snowflake_db
+        return snowflake_db.describe_table(table)
     name = _table_name(table) if table is not None else None
     with _connection() as conn:
         tables = _catalog(conn)
@@ -154,6 +169,9 @@ def describe_table(table: str | None = None) -> dict:
 
 def sample_values(table: str, column: str) -> dict:
     """Return up to 20 distinct, non-null values using safely quoted identifiers."""
+    if backend() == "snowflake":
+        from agent import snowflake_db
+        return snowflake_db.sample_values(table, column)
     name = _table_name(table)
     if not IDENTIFIER.fullmatch(column) or column.lower() in PERSONAL_COLUMNS:
         raise ValueError("Use a plain, non-personal column name.")
@@ -173,6 +191,9 @@ def sample_values(table: str, column: str) -> dict:
 def run(sql: str) -> list[dict]:
     """Execute one validated SELECT using only live physical Gold tables."""
     tables = validate(sql)
+    if backend() == "snowflake":
+        from agent import snowflake_db
+        return snowflake_db.run(sql, tables)
     with _connection() as conn:
         if not tables <= _catalog(conn).keys():
             raise ValueError("Use describe_table: only accessible physical Gold tables are allowed, not views.")

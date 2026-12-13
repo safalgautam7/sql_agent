@@ -5,6 +5,7 @@ import json
 from typing import Annotated
 
 import psycopg
+from snowflake.connector.errors import Error as SnowflakeError
 from claude_agent_sdk import ToolAnnotations, create_sdk_mcp_server, tool
 
 from agent import db
@@ -44,11 +45,11 @@ def create_tools(turn: Answer):
                     raise ValueError("SQL failure limit reached. Do not invent a data-backed answer.")
                 try:
                     result = await asyncio.to_thread(operation)
-                except (psycopg.Error, ValueError):
+                except (psycopg.Error, SnowflakeError, ValueError):
                     if name == "run SQL":
                         sql_failures += 1
                     raise
-            except (psycopg.Error, ValueError) as exc:
+            except (psycopg.Error, SnowflakeError, ValueError) as exc:
                 summary = (str(exc).splitlines() or [type(exc).__name__])[0]
                 payload = {
                     "error": summary,
@@ -76,7 +77,7 @@ def create_tools(turn: Answer):
     @tool(
         "describe_table",
         "Inspect the live Gold schema before writing SQL. With no table, list accessible "
-        "physical Gold tables; with a table, return its non-personal columns and PostgreSQL "
+        "physical Gold tables; with a table, return its non-personal columns and warehouse "
         "types. Views, foreign tables, raw/staging/ingestion tables are never exposed.",
         {"type": "object", "properties": {
             "table": {"type": "string", "description": "Optional Gold table, for example gold.fact_sales"},
@@ -102,12 +103,12 @@ def create_tools(turn: Answer):
 
     @tool(
         "run_sql",
-        "Run one read-only PostgreSQL SELECT using only physical Gold tables discovered "
+        "Run one read-only warehouse SELECT using only physical Gold tables discovered "
         "with describe_table. Returns at most 100 rows. Aggregate and calculate final metrics "
         "in SQL, using CTEs for consolidated results. Use explicit non-personal columns. "
         "Multiple successful queries are allowed; errors can be corrected within five SQL "
         "failures and forty total tool calls. Never query raw, staging, ingestion or ETL tables.",
-        {"sql": Annotated[str, "One PostgreSQL SELECT, with schema-qualified gold.table_name references"]},
+        {"sql": Annotated[str, "One SELECT in the configured warehouse dialect with Gold-qualified tables"]},
         READ_ONLY,
     )
     async def run_sql(args):

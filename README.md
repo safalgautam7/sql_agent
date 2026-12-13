@@ -1,5 +1,19 @@
 # Retail agent: bootcamp starter
 
+## Snowflake warehouse
+
+Set `WAREHOUSE_BACKEND=snowflake` and `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`,
+`SNOWFLAKE_PASSWORD`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_WAREHOUSE`,
+`SNOWFLAKE_DATABASE`, `SNOWFLAKE_SCHEMA` in `.env`. The schema identifies your
+curated Gold layer (for this warehouse, `TGT`). Use a read-only role with SELECT
+access only to approved tables. Other schemas and views are not exposed.
+`SNOWFLAKE_DISCOVERY_SCHEMAS` does not widen this boundary.
+
+Run `docker compose up -d --build --no-deps app` after changing dependencies or
+environment settings. Snowflake mode ignores `DATABASE_URL` and does not fall
+back to PostgreSQL on errors. The local PostgreSQL service may remain running
+but is not used by the Snowflake adapter.
+
 The app you build over the ten days of the Ycotek bootcamp's AI module: a chat that answers
 questions about the retail warehouse in plain English.
 
