@@ -1,4 +1,7 @@
-# Retail agent: bootcamp starter
+# Retail warehouse agent
+
+Read-only retail questions, clarification choices, report delegation and persistent
+conversations, backed by Snowflake. Open **http://localhost:8501**.
 
 ## Snowflake warehouse
 
@@ -14,42 +17,61 @@ environment settings. Snowflake mode ignores `DATABASE_URL` and does not fall
 back to PostgreSQL on errors. The local PostgreSQL service may remain running
 but is not used by the Snowflake adapter.
 
-The app you build over the ten days of the Ycotek bootcamp's AI module: a chat that answers
-questions about the retail warehouse in plain English.
+## Start / test
 
-You need Docker, [just](https://just.systems/man/en/packages.html) and an Anthropic API key.
-
-```bash
-cp .env.example .env     # add your Anthropic API key
-just start               # builds the app, loads the warehouse once, serves the chat
-```
-
-Then open http://localhost:8501. The first start builds the image and loads the seeded warehouse,
-which takes a few minutes; later starts take seconds.
-
-The app runs in Docker with this folder mounted, so your edits reload by themselves. Claude works
-inside the container too, so the commands it runs can't reach the rest of your laptop.
+Do not overwrite an existing `.env`. For a new installation, copy `.env.example`
+and set either `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, plus Snowflake settings.
 
 ```bash
-just check 1             # the day's check, with just start running; `all` runs days 3 to 9
-just stop                # stop everything; the warehouse keeps its data
-just install             # optional: a local environment, so your editor knows the packages
+docker compose up -d --build --no-deps app
+docker compose exec app python -m agent.run_agent "Count all sales rows."
+.venv/bin/python -m unittest discover -s tests -v
+
+# Real Snowflake checks, no model calls:
+docker compose exec -e RUN_SNOWFLAKE_INTEGRATION=1 app python -m unittest discover -s tests -p test_snowflake_live.py -v
+
+# Full HTTP acceptance suite: uses Claude credits and read-only warehouse compute
+docker compose exec app python -m checks.snowflake_acceptance --live
+
+# Real model deliberately repairs one invalid column (uses credits)
+docker compose exec -e RUN_CLAUDE_INTEGRATION=1 app python -m unittest discover -s tests -p test_sdk_live.py -v
 ```
 
-## What is already here
+`just ask "..."` uses the shared CLI path. `just verify` runs live acceptance.
+In Snowflake mode `just check N` runs the full Snowflake acceptance suite, not the
+old PostgreSQL day fixtures. PostgreSQL remains available with `WAREHOUSE_BACKEND=postgres`.
+Do not run the PostgreSQL seed/customer scripts as Snowflake migrations.
 
-- `app/` is the chat UI. Don't edit it. It calls `answer()` and draws whatever fields of the
-  returned `Answer` (`app/contract.py`) are filled.
-- `agent/answer.py` is where you start. It yields one `Answer` and does nothing else yet.
-- `docs/` describes the warehouse for the agent: tables, metric definitions and query rules.
-- `db/seed.py` builds a seeded copy of the Gold layer, for days 1–2 and as a fallback later.
-- `checks/` holds each day's check questions and the checker behind `just check`.
-- `playground/` is a small file with bugs, for day 1. `git checkout playground/` puts it back.
+## Features and boundaries
 
-## Your own Gold layer
+- `agent/run_agent.py`: one guarded entry point for browser and CLI.
+- `agent/guards.py`: fail-closed question classifier and hashed decision audit.
+- `agent/tools.py`: discovery, sampling, guarded SQL and clickable clarification.
+- `agent/privacy.py`: blocks known private columns and redacts tool/UI payloads.
+- `agent/reporting.py`: native report-writer agent with no database/file/shell tools.
+- `agent/session.py`: SQLite session index, per-chat OS locks, owner checks and
+  invalidation when Gold data fingerprints or assistant configuration change.
+- `app/identity.py`: signed HttpOnly anonymous browser cookie; submitted `user`
+  cannot claim a different browser's chats. CLI uses its OS identity.
+- `docs/snowflake_metrics.md` and `docs/snowflake_rules.md`: actual physical mappings
+  and explicit reporting definitions, separate from PostgreSQL example documents.
 
-From day 3 the agent queries the Gold layer you built in Module 2. Set `APP_DATABASE_URL` in `.env`
-to a read-only role on it, using `host.docker.internal` for a database on your machine, then
-restart. For day 6, `WAREHOUSE_ADMIN_URL=… just customers` adds loyalty customers to it.
+State and SDK transcripts live under `.home/` (Git-ignored). Never publish them.
+The data fingerprint is Gold-only `HASH_AGG`, not ETL business evidence. It detects
+updates/deletes as well as row additions; it is not cryptographic. Set
+`WAREHOUSE_DATA_VERSION` to force reset after an approved publication.
 
-Each day's finished result lives on the `day-NN` branch, published after that day's check.
+The default per-answer limits are 40 tool calls, 5 SQL failures, 32 model turns,
+$0.50 main-agent budget and $0.05 classifier budget. Report costs are SDK-reported,
+not reconciled billing statements. No numeric answer is fabricated after total SQL failure.
+
+## Submission / learning
+
+See [DEMO.md](DEMO.md), [current architecture](docs/IMPLEMENTATION.md), and the
+[day-by-day learning guide](docs/BOOTCAMP_SNOWFLAKE_LEARNING_GUIDE.md).
+
+This is a local learning/demo service, not a public multi-user deployment. Signed
+anonymous cookies are not real authentication. Add SSO/server-derived identity,
+rate limits, retention and deployment controls before exposing it publicly.
+Regex redaction is defense in depth, not comprehensive PII detection. Metric
+mappings must be reconciled with the upstream data owner before production use.

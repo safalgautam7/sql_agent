@@ -12,7 +12,6 @@ from decimal import Decimal
 from pathlib import Path
 
 import psycopg
-import yaml
 
 from agent.answer import answer
 from app.contract import Answer
@@ -117,6 +116,7 @@ def meets(expect: str, case: dict, ans: Answer) -> tuple[bool, str]:
 
 async def run_day(path: Path) -> list[tuple[str, bool]]:
     """Ask one day's check questions, print each result, and return every expectation's outcome."""
+    import yaml  # legacy PostgreSQL fixtures only
     cases = yaml.safe_load(path.read_text())
     chats: dict[str, str] = {}
     outcomes, passed = [], 0
@@ -138,6 +138,18 @@ async def run_day(path: Path) -> list[tuple[str, bool]]:
 
 
 async def main(day: str) -> None:
+    from agent.db import backend
+    if backend() == "snowflake":
+        import sys
+        from checks.snowflake_acceptance import main as verify
+        print("Snowflake mode: running full HTTP acceptance, not PostgreSQL day fixtures.")
+        old = sys.argv
+        try:
+            sys.argv = [old[0], "--live"]
+            verify()
+        finally:
+            sys.argv = old
+        return
     days = range(3, 10) if day == "all" else [int(day)]
     paths = [ROOT / "checks" / f"day{n:02d}.yaml" for n in days]
     # Day 1's agent edits playground/, so its files are put back after the check.

@@ -1,5 +1,10 @@
 # Retail SQL Agent Architecture
 
+> Historical Day 4 design. The current Days 5–10 architecture (guards, privacy,
+> reporting, persistent owned sessions and Snowflake semantics) is documented in
+> [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md). PostgreSQL-specific details
+> below describe the original adapter, not the active Snowflake connection.
+
 Backend and Claude Agent SDK only; frontend rendering is unchanged.
 
 ## System flow

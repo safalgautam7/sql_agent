@@ -14,8 +14,8 @@ def _document(name: str, tag: str) -> str:
 
 SYSTEM_PROMPT = "\n\n".join(
     [
-        _document("rules.md", "query_rules"),
-        _document("metrics.md", "metrics"),
+        _document("snowflake_rules.md" if backend() == "snowflake" else "rules.md", "query_rules"),
+        _document("snowflake_metrics.md" if backend() == "snowflake" else "metrics.md", "metrics"),
         f"The SQL dialect is {backend()}. Use this dialect and exact names discovered live. "
         "Snowflake unquoted identifiers resolve to uppercase. Do not use PostgreSQL-specific syntax on Snowflake.",
         """You answer managers' questions about retail sales in this warehouse.
@@ -75,13 +75,14 @@ Never claim a failed query succeeded or provide fabricated numeric results.
 
 if backend() == "snowflake":
     schema = os.environ.get("SNOWFLAKE_SCHEMA", "GOLD")
-    SYSTEM_PROMPT = SYSTEM_PROMPT.replace("gold", schema).replace("Gold", "curated Gold")
+    SYSTEM_PROMPT = SYSTEM_PROMPT.replace("gold schema", f"{schema} schema")
     SYSTEM_PROMPT += (
         f"\nThe curated Gold layer is the Snowflake schema {schema}, not a schema named GOLD. "
         "Documentation uses conceptual example names; actual names and columns differ. "
         "Discover the actual fact/dimension tables and join keys. Never assume fact_sales, "
         "dim_location or any documented column exists. If a metric cannot be mapped reliably, explain why."
     )
+    SYSTEM_PROMPT += "\nUse SALE_DATE directly for the Gold transaction anchor; a date-dimension join is only needed for calendar attributes."
 
 SYSTEM_PROMPT += """
 When an essential measure, period or comparison is ambiguous, call ask_user with

@@ -22,9 +22,7 @@ MAX_TURNS = 32
 
 
 def _check_credentials() -> bool:
-    """Drop blank credentials and report whether a usable one is left.
-    option to chosee between api key and oauth token --> by default api key 
-    """
+    """Drop blank credentials; the SDK prefers an API key if both are configured."""
     for name in CREDENTIALS:
         if not os.environ.get(name, "").strip():
             os.environ.pop(name, None)
@@ -43,6 +41,9 @@ async def run_agent(question: str, chat_id: str, user: str) -> AsyncIterator[Ans
         yield Answer(text="Chat unavailable. Start a new chat.", blocked="Chat unavailable")
     except session.Busy:
         yield Answer(text="This chat is busy. Please wait for the current answer.", blocked="Chat busy")
+    except Exception as exc:
+        print(f"Agent state failure: {type(exc).__name__}", flush=True)
+        yield Answer(text="The assistant state is unavailable. Please retry or start a new chat.")
 
 
 async def _answer_locked(question, chat_id, user):
@@ -92,6 +93,7 @@ async def _answer_locked(question, chat_id, user):
     text = ""
     pending = {}
     sdk_id = None
+    quota_detail = None
     try:
         # SDK-hosted tools need the client's bidirectional control connection.
         # One session contains query calls, returned rows/errors and the final reply.
@@ -104,6 +106,8 @@ async def _answer_locked(question, chat_id, user):
                     if message.error:
                         failed = True
                         authentication_failed |= message.error == "authentication_failed"
+                        if message.error == "rate_limit":
+                            quota_detail = "".join(b.text for b in message.content if isinstance(b, TextBlock))
                         print(f"Claude assistant error: {message.error}", flush=True)
                     # Replace planning text with the latest assistant response.
                     text = "".join(b.text for b in message.content if isinstance(b, TextBlock))
@@ -124,7 +128,9 @@ async def _answer_locked(question, chat_id, user):
         print(f"Claude request failed: {type(exc).__name__}", flush=True)
         failed = True
 
-    if authentication_failed:
+    if quota_detail:
+        turn.text = "Claude quota/rate limit reached. " + quota_detail
+    elif authentication_failed:
         turn.text = "Claude authentication failed. Refresh CLAUDE_CODE_OAUTH_TOKEN or set a valid ANTHROPIC_API_KEY in `.env`, then recreate the app container."
     elif failed or not completed:
         turn.text = "Claude couldn't finish this answer. Check the server logs and your Claude configuration."
@@ -138,7 +144,9 @@ async def _answer_locked(question, chat_id, user):
         turn.text = "Please choose one of the options below so I can query the right measure and period."
     if turn.usage is None:
         turn.usage = Usage(cost_usd=gate.cost_usd)
-    if completed and not failed and sdk_id and not pending:
+    if completed and not failed and sdk_id and not pending and not any(
+        step.tool == "delegate" and not step.ok for step in turn.steps
+    ):
         session.save(chat_id, user, revision, sdk_id, turn.usage.cost_usd)
     else:
         session.invalidate(chat_id, user)

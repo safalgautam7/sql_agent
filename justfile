@@ -28,3 +28,7 @@ install:
 # Ask through the same guards, privacy and session path as the browser
 ask question:
     docker compose exec app python -m agent.run_agent {{quote(question)}}
+
+# Paid live Snowflake + localhost acceptance suite
+verify:
+    docker compose exec app python -m checks.snowflake_acceptance --live

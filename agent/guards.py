@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
+from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, TextBlock
+from agent.privacy import redact_text
 
 STATE_DIR = Path(__file__).resolve().parent.parent / ".home" / "agent-state"
 INJECTION = re.compile(
@@ -67,6 +68,11 @@ async def check_question(question: str) -> GuardResult:
         async with ClaudeSDKClient(options=options) as client:
             await client.query(json.dumps({"question": question}))
             async for message in client.receive_response():
+                if isinstance(message, AssistantMessage) and message.error == "rate_limit":
+                    detail = "".join(block.text for block in message.content if isinstance(block, TextBlock))
+                    return GuardResult(redact_text("Claude quota/rate limit reached. " + detail), cost)
+                if isinstance(message, AssistantMessage) and message.error == "authentication_failed":
+                    return GuardResult("Claude authentication failed. Refresh the configured credential.", cost)
                 if not isinstance(message, ResultMessage):
                     continue
                 cost = message.total_cost_usd or 0.0

@@ -29,6 +29,7 @@ def connection():
     _identifier(settings["schema"])
     with snowflake.connector.connect(
         **settings, login_timeout=15, network_timeout=30,
+        enable_server_session_keep_alive_auto_detection=False,
         session_parameters={"STATEMENT_TIMEOUT_IN_SECONDS": 10,
                             "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS": 10,
                             "QUERY_TAG": "retail-agent-gold-only"},
@@ -63,7 +64,7 @@ def _catalog(conn):
 
 def _table(table, catalog):
     parts = table.split(".")
-    if len(parts) != 2 or parts[0] != os.environ["SNOWFLAKE_SCHEMA"] or not IDENTIFIER.fullmatch(parts[1]):
+    if len(parts) != 2 or parts[0].upper() != os.environ["SNOWFLAKE_SCHEMA"].upper() or not IDENTIFIER.fullmatch(parts[1]):
         raise ValueError("Use a plain table name qualified with the configured Gold schema.")
     name = parts[1].upper()
     if name not in catalog:
@@ -119,4 +120,4 @@ def data_revision():
         schema = _identifier(os.environ["SNOWFLAKE_SCHEMA"])
         queries = [f"SELECT '{name}' AS name, COUNT(*) AS n, HASH_AGG(*) AS fingerprint "
                    f"FROM {schema}.{_identifier(name)}" for name in tables]
-        return _rows(conn, " UNION ALL ".join(queries))
+        return sorted(_rows(conn, " UNION ALL ".join(queries)), key=lambda row: row["name"])

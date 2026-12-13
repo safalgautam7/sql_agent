@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from claude_agent_sdk import ResultMessage
+from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 from agent.answer import answer
 from agent.guards import GuardResult, audit, check_question
 from test_agent import local_tools
@@ -41,6 +41,18 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                 result = await check_question("a question")
                 self.assertEqual(result.reason is None, label == "warehouse")
                 self.assertEqual(result.cost_usd, 0.001)
+
+    async def test_quota_limit_is_reported_without_running_warehouse(self):
+        class Client:
+            def __init__(self, options): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def query(self, question): pass
+            async def receive_response(self):
+                yield AssistantMessage(content=[TextBlock(text="Weekly limit reached")], model="test", error="rate_limit")
+        with patch("agent.guards.ClaudeSDKClient", Client):
+            result = await check_question("Count sales")
+        self.assertIn("Weekly limit", result.reason)
 
     async def test_refusal_never_runs_main_client(self):
         with patch("agent.run_agent._check_credentials", return_value=True), \

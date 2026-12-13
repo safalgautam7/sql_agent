@@ -47,6 +47,11 @@ def result_message():
 
 
 class DatabaseTests(unittest.TestCase):
+    def setUp(self):
+        backend = patch.dict("os.environ", {"WAREHOUSE_BACKEND": "postgres"})
+        backend.start()
+        self.addCleanup(backend.stop)
+
     def test_accepts_gold_selects_ctes_and_metrics(self):
         for sql in (
             "SELECT SUM(gross_sales_amount - discount_amount) FROM gold.fact_sales",

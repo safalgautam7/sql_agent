@@ -101,7 +101,7 @@ def create_tools(turn: Answer):
         "physical Gold tables; with a table, return its non-personal columns and warehouse "
         "types. Views, foreign tables, raw/staging/ingestion tables are never exposed.",
         {"type": "object", "properties": {
-            "table": {"type": "string", "description": "Optional Gold table, for example gold.fact_sales"},
+            "table": {"type": "string", "description": "Optional schema-qualified table; use the exact name from discovery"},
         }, "additionalProperties": False},
         READ_ONLY,
     )
@@ -114,7 +114,7 @@ def create_tools(turn: Answer):
         "non-null values of one non-personal column. Accepts plain identifiers only. "
         "Sampling does not replace an aggregate query or overwrite its selected result.",
         {
-            "table": Annotated[str, "A schema-qualified physical Gold table, for example gold.dim_item"],
+            "table": Annotated[str, "A schema-qualified physical Gold table returned by describe_table"],
             "column": Annotated[str, "One plain non-personal column in that table, for example department"],
         },
         READ_ONLY,
