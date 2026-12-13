@@ -18,6 +18,7 @@ TOOL_NAMES = [
     "mcp__warehouse__describe_table",
     "mcp__warehouse__sample_values",
     TOOL_NAME,
+    "mcp__warehouse__ask_user",
 ]
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
@@ -38,6 +39,8 @@ def create_tools(turn: Answer):
                         full_input=args)
             turn.steps.append(step)
             try:
+                if turn.choices:
+                    raise ValueError("Clarification is pending. End the turn and wait for the user's choice.")
                 if calls >= MAX_TOOL_CALLS:
                     raise ValueError("Tool call limit reached. Explain which work could not be completed.")
                 calls += 1
@@ -114,7 +117,29 @@ def create_tools(turn: Answer):
     async def run_sql(args):
         return await invoke("run SQL", args, lambda: db.run(args["sql"]))
 
-    return create_sdk_mcp_server(name="warehouse", tools=[describe_table, sample_values, run_sql])
+    @tool(
+        "ask_user",
+        "Ask a clarifying question with two or three standalone choices, then end this turn.",
+        {"type": "object", "properties": {
+            "question": {"type": "string", "minLength": 1, "maxLength": 300},
+            "choices": {"type": "array", "minItems": 2, "maxItems": 3,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 500}},
+        }, "required": ["question", "choices"], "additionalProperties": False},
+        READ_ONLY,
+    )
+    async def ask_user(args):
+        nonlocal calls
+        async with lock:
+            if calls >= MAX_TOOL_CALLS:
+                return _response("Tool call limit reached", {}, error=True)
+            calls += 1
+            turn.choices = list(args["choices"])
+            step = Step(tool="ask_user", input=args["question"], full_input=args)
+            step.done("Clarification requested", output={"choices": turn.choices})
+            turn.steps.append(step)
+            return _response("Choices shown", {"instruction": "End the turn and wait for a choice."})
+
+    return create_sdk_mcp_server(name="warehouse", tools=[describe_table, sample_values, run_sql, ask_user])
 
 
 def _response(summary: str, payload: dict, error: bool = False) -> dict:

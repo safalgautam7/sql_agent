@@ -4,7 +4,7 @@ import json
 import unittest
 from datetime import date, datetime, time
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import psycopg
 from claude_agent_sdk import (
@@ -12,6 +12,7 @@ from claude_agent_sdk import (
 )
 
 from agent import db
+from agent.guards import GuardResult
 from agent.answer import MAX_TURNS, answer
 from agent.messages import serialize
 from agent.prompts import SYSTEM_PROMPT
@@ -189,7 +190,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                         await session.initialize()
                         listing = (await session.list_tools()).model_dump(by_alias=True)
                         tools = {item["name"]: item for item in listing["tools"]}
-                        self.assertEqual(set(tools), {"describe_table", "sample_values", "run_sql"})
+                        self.assertEqual(set(tools), {"describe_table", "sample_values", "run_sql", "ask_user"})
                         for item in tools.values():
                             self.assertTrue(item["annotations"]["readOnlyHint"])
                             self.assertFalse(item["annotations"]["destructiveHint"])
@@ -277,6 +278,11 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AnswerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        gate = patch("agent.answer.check_question", new=AsyncMock(return_value=GuardResult()))
+        gate.start()
+        self.addCleanup(gate.stop)
+
     async def test_data_and_failed_query_answers(self):
         class Client:
             def __init__(self, options):

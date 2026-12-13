@@ -8,6 +8,7 @@ from claude_agent_sdk import (
 )
 
 from agent.prompts import SYSTEM_PROMPT
+from agent.guards import audit, check_question
 from agent.messages import serialize
 from agent.tools import TOOL_NAMES, create_tools
 from app.contract import Answer, Usage
@@ -32,6 +33,12 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
     if not _check_credentials():
         yield Answer(text="No Claude credential found. Set ANTHROPIC_API_KEY or "
                           "CLAUDE_CODE_OAUTH_TOKEN in `.env`.")
+        return
+
+    gate = await check_question(question)
+    audit("question", question, gate.reason)
+    if gate.reason:
+        yield Answer(blocked=gate.reason, text=gate.reason, usage=Usage(cost_usd=gate.cost_usd))
         return
 
     options = ClaudeAgentOptions(
@@ -76,7 +83,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
                     turn.usage = Usage(
                         input_tokens=(message.usage or {}).get("input_tokens", 0),
                         output_tokens=(message.usage or {}).get("output_tokens", 0),
-                        cost_usd=message.total_cost_usd or 0.0,
+                        cost_usd=(message.total_cost_usd or 0.0) + gate.cost_usd,
                     )
     except Exception as exc:  # show a readable reply instead of crashing the chat
         print(f"Claude request failed: {exc!r}", flush=True)
@@ -90,4 +97,8 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         turn.text = "I couldn't obtain a working Gold query within the allowed limits, so I can't provide a data-backed answer."
     else:
         turn.text = text or "Claude returned an empty answer. Please try again."
+    if turn.choices and not failed:
+        turn.text = "Please choose one of the options below so I can query the right measure and period."
+    if turn.usage is None:
+        turn.usage = Usage(cost_usd=gate.cost_usd)
     yield turn

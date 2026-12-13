@@ -190,7 +190,13 @@ def sample_values(table: str, column: str) -> dict:
 
 def run(sql: str) -> list[dict]:
     """Execute one validated SELECT using only live physical Gold tables."""
-    tables = validate(sql)
+    from agent.guards import audit
+    try:
+        tables = validate(sql)
+    except ValueError:
+        audit("sql", sql, "SQL policy rejected the query")
+        raise
+    audit("sql", sql)
     if backend() == "snowflake":
         from agent import snowflake_db
         return snowflake_db.run(sql, tables)
