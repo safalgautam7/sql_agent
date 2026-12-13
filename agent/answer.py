@@ -8,10 +8,12 @@ from claude_agent_sdk import (
 )
 
 from agent.prompts import SYSTEM_PROMPT
-from agent.tools import TOOL_NAME, create_tools
+from agent.messages import serialize
+from agent.tools import TOOL_NAMES, create_tools
 from app.contract import Answer, Usage
 
 CREDENTIALS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+MAX_TURNS = 32
 
 
 def _check_credentials() -> bool:
@@ -37,12 +39,12 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         model=os.environ.get("CLAUDE_MODEL") or None,  # unset: the SDK's default model
         tools=[],  # no built-in file, shell or web tools
         mcp_servers={"warehouse": create_tools(turn)},
-        allowed_tools=[TOOL_NAME],
+        allowed_tools=TOOL_NAMES,
         permission_mode="dontAsk",
         strict_mcp_config=True,  # no MCP servers from local config
         setting_sources=[],  # ignore local Claude settings and CLAUDE.md
         max_budget_usd=0.50,
-        max_turns=8,
+        max_turns=MAX_TURNS,
         output_format=None,
     )
 
@@ -56,6 +58,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         async with ClaudeSDKClient(options=options) as client:
             await client.query(question)
             async for message in client.receive_response():
+                turn.messages.append(serialize(message))
                 if isinstance(message, AssistantMessage):
                     if message.error:
                         failed = True
@@ -83,8 +86,8 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         turn.text = "Claude authentication failed. Refresh CLAUDE_CODE_OAUTH_TOKEN or set a valid ANTHROPIC_API_KEY in `.env`, then recreate the app container."
     elif failed or not completed:
         turn.text = "Claude couldn't finish this answer. Check the server logs and your Claude configuration."
-    elif turn.steps and turn.rows is None:
-        turn.text = "I couldn't obtain a working query within the allowed attempts, so I can't provide a data-backed answer."
+    elif any(step.tool == "run SQL" for step in turn.steps) and turn.rows is None:
+        turn.text = "I couldn't obtain a working Gold query within the allowed limits, so I can't provide a data-backed answer."
     else:
         turn.text = text or "Claude returned an empty answer. Please try again."
     yield turn

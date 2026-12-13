@@ -17,7 +17,11 @@ Each rule comes with the reason, so you can tell when it applies.
    filter them out unless the question asks for gross sales before returns.
 5. **Compute Net Sales from gross and discount.** A few loaded rows have a `net_sales_amount` that
    doesn't equal gross minus discount. Use `SUM(gross_sales_amount - discount_amount)`.
-6. **Data runs up to the last load.** `etl.load_runs` says when the warehouse was last loaded; "today"
-   in a question means the day after the last loaded day.
+6. **Use Gold data to anchor relative dates.** Join `gold.fact_sales` to `gold.dim_date` and find
+   the maximum transaction `calendar_date`. "Today" means the day after that date; derive
+   "last month" and "this year" from that anchor. State that the period is based on the latest
+   Gold transaction date, not the ingestion timestamp or machine clock. If there are no Gold
+   sales, explain that relative periods cannot be resolved. Do not read `etl.load_runs` or raw,
+   staging, bronze, silver or ingestion data.
 7. **Personal data stays out of answers.** Don't list customers' names, emails or phones; answer with
    totals, or with customer ids if a list is truly needed.

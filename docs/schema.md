@@ -1,7 +1,8 @@
 # Warehouse schema
 
-The Gold layer of the retail warehouse, in the `gold` schema of Postgres. One fact table and four
-dimensions in a star. Read [rules.md](rules.md) before writing SQL against it.
+Human reference for the seeded Gold layer in Postgres. The agent discovers the current physical
+schema with `describe_table`; this file is not injected into its prompt. Read [rules.md](rules.md)
+for business semantics. Only physical Gold tables are queryable, never raw/ingestion tables or views.
 
 ## gold.fact_sales
 One row per transaction line: one item, at one location, on one day.
@@ -39,6 +40,3 @@ One row per location **version**. Hierarchy: `region` → `district` → locatio
 One row per loyalty customer **version**; `tier` is `Silver` or `Gold`.
 `customer_key` (surrogate), `customer_id`, `full_name`, `email`, `phone`, `tier`, `effective_from`,
 `effective_to`, `is_current`. Names, emails and phone numbers are personal data.
-
-## etl.load_runs
-One row per warehouse load: `table_name`, `loaded_at`, `rows_loaded`, `status`.

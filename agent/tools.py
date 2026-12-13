@@ -1,73 +1,124 @@
-"""Local SDK tools; database logic can later be hosted by an external MCP server."""
+"""In-process MCP tools for live, strictly Gold-only warehouse access."""
 
 import asyncio
 import json
+from typing import Annotated
 
 import psycopg
-import sqlglot
-from claude_agent_sdk import create_sdk_mcp_server, tool
-from sqlglot import exp
+from claude_agent_sdk import ToolAnnotations, create_sdk_mcp_server, tool
 
 from agent import db
 from app.contract import Answer, Step
 
-RETRIES = 3  # Total SQL attempts per question, including the first attempt.
+MAX_TOOL_CALLS = 40
+MAX_SQL_FAILURES = 5
 TOOL_NAME = "mcp__warehouse__run_sql"
-
-
-def _is_context_query(sql: str) -> bool:
-    """Recognize validated load-metadata/constant queries, including CTEs.
-
-    Unqualified CTE references are not physical warehouse tables. A query
-    combining load metadata with business tables is a business-data query.
-    """
-    tree = sqlglot.parse_one(sql, read="postgres")
-    tables = {(table.db, table.name) for table in tree.find_all(exp.Table) if table.db}
-    return tables <= {("etl", "load_runs")}
+TOOL_NAMES = [
+    "mcp__warehouse__describe_table",
+    "mcp__warehouse__sample_values",
+    TOOL_NAME,
+]
+READ_ONLY = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+)
 
 
 def create_tools(turn: Answer):
-    """Create isolated per-question tools and capture their activity for the caller."""
-    attempts = 0
-    has_business_result = False
+    """Create isolated counters and tools; successful lookups do not use retries."""
+    calls = 0
+    sql_failures = 0
+    lock = asyncio.Lock()
+
+    async def invoke(name, args, operation):
+        nonlocal calls, sql_failures
+        # Serialize tool activity so parallel model calls cannot exceed budgets.
+        async with lock:
+            step = Step(tool=name, input=args.get("sql") or ", ".join(args.values()),
+                        full_input=args)
+            turn.steps.append(step)
+            try:
+                if calls >= MAX_TOOL_CALLS:
+                    raise ValueError("Tool call limit reached. Explain which work could not be completed.")
+                calls += 1
+                if name == "run SQL" and sql_failures >= MAX_SQL_FAILURES:
+                    raise ValueError("SQL failure limit reached. Do not invent a data-backed answer.")
+                try:
+                    result = await asyncio.to_thread(operation)
+                except (psycopg.Error, ValueError):
+                    if name == "run SQL":
+                        sql_failures += 1
+                    raise
+            except (psycopg.Error, ValueError) as exc:
+                summary = (str(exc).splitlines() or [type(exc).__name__])[0]
+                payload = {
+                    "error": summary,
+                    "sql_failures_remaining": max(0, MAX_SQL_FAILURES - sql_failures),
+                    "tool_calls_remaining": max(0, MAX_TOOL_CALLS - calls),
+                }
+                step.done(summary, output=payload, ok=False)
+                return _response(summary, payload, error=True)
+
+            if name == "run SQL":
+                turn.sql, turn.rows = args["sql"], result
+                payload = {"rows": result, "row_limit": db.ROW_LIMIT,
+                           "possibly_truncated": len(result) == db.ROW_LIMIT}
+                summary = f"Returned {len(result)} rows from Gold"
+            elif name == "describe_table":
+                payload = result
+                summary = (f"{len(result['columns'])} non-personal columns in {result['table']}"
+                           if "columns" in result else f"{len(result['tables'])} physical Gold tables")
+            else:
+                payload = result
+                summary = f"{len(result['values'])} distinct values from {result['table']}.{result['column']}"
+            step.done(summary, output=payload)
+            return _response(summary, payload)
+
+    @tool(
+        "describe_table",
+        "Inspect the live Gold schema before writing SQL. With no table, list accessible "
+        "physical Gold tables; with a table, return its non-personal columns and PostgreSQL "
+        "types. Views, foreign tables, raw/staging/ingestion tables are never exposed.",
+        {"type": "object", "properties": {
+            "table": {"type": "string", "description": "Optional Gold table, for example gold.fact_sales"},
+        }, "additionalProperties": False},
+        READ_ONLY,
+    )
+    async def describe_table(args):
+        return await invoke("describe_table", args, lambda: db.describe_table(args.get("table")))
+
+    @tool(
+        "sample_values",
+        "Check actual label spellings before filtering Gold data. Return up to 20 distinct "
+        "non-null values of one non-personal column. Accepts plain identifiers only. "
+        "Sampling does not replace an aggregate query or overwrite its selected result.",
+        {
+            "table": Annotated[str, "A schema-qualified physical Gold table, for example gold.dim_item"],
+            "column": Annotated[str, "One plain non-personal column in that table, for example department"],
+        },
+        READ_ONLY,
+    )
+    async def sample_values(args):
+        return await invoke("sample_values", args, lambda: db.sample_values(args["table"], args["column"]))
 
     @tool(
         "run_sql",
-        "Run a read-only PostgreSQL SELECT against the retail warehouse. Returns up to "
-        "100 rows; aggregate in SQL and use LIMIT for rankings. Errors may be corrected "
-        "within the three-attempt limit. Only documented, schema-qualified tables and "
-        "non-personal columns are allowed.",
-        {"sql": str},
+        "Run one read-only PostgreSQL SELECT using only physical Gold tables discovered "
+        "with describe_table. Returns at most 100 rows. Aggregate and calculate final metrics "
+        "in SQL, using CTEs for consolidated results. Use explicit non-personal columns. "
+        "Multiple successful queries are allowed; errors can be corrected within five SQL "
+        "failures and forty total tool calls. Never query raw, staging, ingestion or ETL tables.",
+        {"sql": Annotated[str, "One PostgreSQL SELECT, with schema-qualified gold.table_name references"]},
+        READ_ONLY,
     )
     async def run_sql(args):
-        nonlocal attempts, has_business_result
-        sql = args["sql"]
-        step = Step(tool="run SQL", input=sql, full_input={"sql": sql})
-        turn.steps.append(step)
-        if attempts >= RETRIES:
-            error = "SQL attempt limit reached. Explain that a working answer could not be obtained."
-            step.done(error, ok=False)
-            return {"content": [{"type": "text", "text": error}], "is_error": True}
-        attempts += 1
-        try:
-            rows = await asyncio.to_thread(db.run, sql)
-        except (psycopg.Error, ValueError) as exc:
-            error = str(exc).splitlines()[0]
-            step.done(error, ok=False)
-            return {
-                "content": [{"type": "text", "text": json.dumps({
-                    "error": error, "attempts_remaining": RETRIES - attempts,
-                })}],
-                "is_error": True,
-            }
-        context_only = _is_context_query(sql)
-        if not context_only or not has_business_result:
-            turn.sql, turn.rows = sql, rows
-        if not context_only:
-            has_business_result = True
-        payload = {"rows": rows, "row_limit": db.ROW_LIMIT,
-                   "possibly_truncated": len(rows) == db.ROW_LIMIT}
-        step.done(f"Returned {len(rows)} rows", output=payload)
-        return {"content": [{"type": "text", "text": json.dumps(payload, allow_nan=False)}]}
+        return await invoke("run SQL", args, lambda: db.run(args["sql"]))
 
-    return create_sdk_mcp_server(name="warehouse", tools=[run_sql])
+    return create_sdk_mcp_server(name="warehouse", tools=[describe_table, sample_values, run_sql])
+
+
+def _response(summary: str, payload: dict, error: bool = False) -> dict:
+    """Every model-visible tool output starts with a readable one-line summary."""
+    result = {"content": [{"type": "text", "text": summary + "\n" + json.dumps(payload, allow_nan=False)}]}
+    if error:
+        result["is_error"] = True
+    return result

@@ -52,9 +52,10 @@ DO $$ BEGIN
         CREATE ROLE agent_ro LOGIN PASSWORD 'agent_ro';
     END IF;
 END $$;
-GRANT USAGE ON SCHEMA gold, etl TO agent_ro;
+GRANT USAGE ON SCHEMA gold TO agent_ro;
 GRANT SELECT ON ALL TABLES IN SCHEMA gold TO agent_ro;
-GRANT SELECT ON etl.load_runs TO agent_ro;
+REVOKE SELECT ON etl.load_runs FROM agent_ro;
+REVOKE USAGE ON SCHEMA etl FROM agent_ro;
 """
 
 STORES = [

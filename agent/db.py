@@ -1,32 +1,63 @@
 """Bounded, read-only warehouse access, independent of the agent SDK."""
 
 import os
+import re
+from contextlib import contextmanager
 from datetime import date, datetime, time
 from decimal import Decimal
 
 import psycopg
 import sqlglot
+from psycopg import sql as pg_sql
 from psycopg.rows import dict_row
 from sqlglot import exp
 from sqlglot.optimizer.scope import traverse_scope
 
 ROW_LIMIT = 100
 STATEMENT_TIMEOUT_MS = 10_000
-TABLES = {
-    ("gold", "fact_sales"), ("gold", "dim_date"), ("gold", "dim_item"),
-    ("gold", "dim_location"), ("gold", "dim_customer"), ("etl", "load_runs"),
-}
+SAMPLE_LIMIT = 20
+PERSONAL_COLUMNS = {"full_name", "email", "phone"}
+IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*\Z")
 SAFE_FUNCTIONS = {
     "ABS", "AND", "AVG", "CASE", "CAST", "CEIL", "COALESCE", "CONCAT", "COUNT", "CURRENT_DATE",
     "DATE", "DATE_ADD", "DATE_SUB", "DATE_TRUNC", "DENSE_RANK", "EXTRACT",
     "FLOOR", "GREATEST", "IF", "LAG", "LEAD", "LEAST", "LOWER", "MAX", "MIN",
-    "NULLIF", "OR", "RANK", "ROUND", "ROW_NUMBER", "SUM", "TIME_TO_STR", "TRIM",
+    "NULLIF", "OR", "RANK", "ROUND", "ROW_NUMBER", "STRING_AGG", "SUM", "TIME_TO_STR", "TRIM",
     "TIMESTAMP_TRUNC", "TS_OR_DS_TO_DATE", "UPPER",
 }
 
 
-def validate(sql: str) -> None:
-    """Reject non-queries, unknown relations and unsafe SQL before connecting."""
+# Only this fixed adapter query can access metadata. Model-generated SQL cannot.
+# Views/foreign tables are excluded: a Gold view could otherwise read raw data.
+# Also exclude inheritance trees containing non-Gold or foreign descendants.
+CATALOG_SQL = """
+WITH RECURSIVE descendants AS (
+    SELECT inhparent AS root, inhrelid AS child FROM pg_catalog.pg_inherits
+    UNION
+    SELECT d.root, i.inhrelid
+    FROM descendants d JOIN pg_catalog.pg_inherits i ON i.inhparent = d.child
+)
+SELECT c.relname AS table_name, a.attname AS column_name,
+       pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+       a.attnum AS ordinal_position
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+WHERE n.nspname = 'gold' AND c.relkind IN ('r', 'p')
+  AND a.attnum > 0 AND NOT a.attisdropped
+  AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+  AND NOT EXISTS (
+      SELECT 1 FROM descendants d
+      JOIN pg_catalog.pg_class child ON child.oid = d.child
+      JOIN pg_catalog.pg_namespace ns ON ns.oid = child.relnamespace
+      WHERE d.root = c.oid AND (ns.nspname <> 'gold' OR child.relkind NOT IN ('r', 'p'))
+  )
+ORDER BY c.relname, a.attnum
+"""
+
+
+def validate(sql: str) -> set[str]:
+    """Reject unsafe SQL before connecting; return physical Gold table names."""
     try:
         statements = sqlglot.parse(sql, read="postgres")
     except sqlglot.errors.ParseError as exc:
@@ -41,18 +72,26 @@ def validate(sql: str) -> None:
             name = node.name.upper() if isinstance(node, exp.Anonymous) else node.sql_name()
             if name not in SAFE_FUNCTIONS or isinstance(node.parent, exp.Dot):
                 raise ValueError(f"Function {name} is not allowed.")
-        if isinstance(node, exp.Column) and node.name.lower() in {"full_name", "email", "phone"}:
+        if isinstance(node, exp.Column) and node.name.lower() in PERSONAL_COLUMNS:
             raise ValueError("Customer personal data cannot be returned.")
+        if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
+            raise ValueError("Select explicit non-personal columns, not *.")
+    tables = set()
     for scope in traverse_scope(tree):
+        # PostgreSQL can return an entire row with SELECT alias or CAST(alias AS text).
+        # Disallow whole-row references, including aliases of subqueries and CTEs.
+        aliases = set(scope.sources)
+        for column in scope.columns:
+            if column.name in aliases:
+                raise ValueError("Whole-row references are not allowed; select explicit columns.")
         for source in scope.sources.values():
             if isinstance(source, exp.Table):
-                if source.catalog or (source.db, source.name) not in TABLES:
-                    raise ValueError("Use only documented, schema-qualified warehouse tables.")
-                if source.name == "dim_customer" and any(
-                    isinstance(item, exp.Star) and not isinstance(item.parent, exp.Count)
-                    for item in tree.walk()
-                ):
-                    raise ValueError("Select explicit non-personal customer columns, not *.")
+                if source.catalog or source.db != "gold" or not isinstance(source.this, exp.Identifier):
+                    raise ValueError("Use only schema-qualified physical Gold tables (gold.table_name).")
+                tables.add(source.name)
+    if not tables:
+        raise ValueError("A data query must read at least one physical Gold table.")
+    return tables
 
 
 def _json_value(value):
@@ -67,13 +106,9 @@ def _json_value(value):
     return value
 
 
-def run(sql: str) -> list[dict]:
-    """Execute one SELECT in a read-only transaction and return at most 100 rows.
-
-    DATABASE_URL must also identify a least-privilege, read-only database role.
-    A server-side cursor bounds fetching even when the SQL has no LIMIT.
-    """
-    validate(sql)
+@contextmanager
+def _connection():
+    """Use least-privilege credentials plus bounded, read-only transactions."""
     url = os.environ.get("DATABASE_URL")
     if not url:
         raise ValueError("DATABASE_URL is not configured.")
@@ -82,6 +117,65 @@ def run(sql: str) -> list[dict]:
         conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT_MS}ms'")
         conn.execute("SET LOCAL lock_timeout = '2000ms'")
         conn.execute("SET LOCAL search_path = pg_catalog")
+        yield conn
+
+
+def _catalog(conn) -> dict[str, list[dict]]:
+    tables = {}
+    for row in conn.execute(CATALOG_SQL).fetchall():
+        tables.setdefault(row["table_name"], []).append({
+            "name": row["column_name"],
+            "type": row["data_type"],
+        })
+    return tables
+
+
+def _table_name(table: str) -> str:
+    parts = table.split(".")
+    if len(parts) != 2 or parts[0] != "gold" or not IDENTIFIER.fullmatch(parts[1]):
+        raise ValueError("Use a plain, schema-qualified Gold table name, for example gold.dim_item.")
+    return parts[1]
+
+
+def describe_table(table: str | None = None) -> dict:
+    """Read current physical Gold tables/columns; never return personal columns."""
+    name = _table_name(table) if table is not None else None
+    with _connection() as conn:
+        tables = _catalog(conn)
+    if name is None:
+        return {"tables": [f"gold.{name}" for name in tables]}
+    if name not in tables:
+        raise ValueError("Table is not an accessible physical Gold table.")
+    return {
+        "table": table,
+        "columns": [column for column in tables[name] if column["name"].lower() not in PERSONAL_COLUMNS],
+    }
+
+
+def sample_values(table: str, column: str) -> dict:
+    """Return up to 20 distinct, non-null values using safely quoted identifiers."""
+    name = _table_name(table)
+    if not IDENTIFIER.fullmatch(column) or column.lower() in PERSONAL_COLUMNS:
+        raise ValueError("Use a plain, non-personal column name.")
+    with _connection() as conn:
+        tables = _catalog(conn)
+        if name not in tables or column not in {item["name"] for item in tables[name]}:
+            raise ValueError("Table or column is not available in physical Gold tables.")
+        query = pg_sql.SQL(
+            "SELECT DISTINCT {column} AS value FROM {table} "
+            "WHERE {column} IS NOT NULL ORDER BY {column} LIMIT %s"
+        ).format(column=pg_sql.Identifier(column), table=pg_sql.Identifier("gold", name))
+        values = [_json_value(row["value"]) for row in conn.execute(query, (SAMPLE_LIMIT,)).fetchall()]
+    return {"table": table, "column": column, "values": values, "value_limit": SAMPLE_LIMIT,
+            "possibly_truncated": len(values) == SAMPLE_LIMIT}
+
+
+def run(sql: str) -> list[dict]:
+    """Execute one validated SELECT using only live physical Gold tables."""
+    tables = validate(sql)
+    with _connection() as conn:
+        if not tables <= _catalog(conn).keys():
+            raise ValueError("Use describe_table: only accessible physical Gold tables are allowed, not views.")
         with conn.cursor(name="agent_rows") as cursor:
             cursor.execute(sql)
             return [_json_value(row) for row in cursor.fetchmany(ROW_LIMIT)]

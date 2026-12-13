@@ -1,89 +1,136 @@
 # Retail SQL Agent Architecture
 
-This describes the agent and Claude Agent SDK only; frontend rendering is excluded.
+Backend and Claude Agent SDK only; frontend rendering is unchanged.
 
 ## System flow
 
 ```mermaid
 flowchart TD
-    Q[Manager question] --> A[agent/answer.py: answer]
-    D[docs/schema.md + rules.md + metrics.md] --> P[agent/prompts.py: SYSTEM_PROMPT]
+    Q[Manager question] --> A[agent/answer.py]
+    D[Business rules and metric definitions] --> P[System prompt]
     P --> C[ClaudeSDKClient: one session per question]
     A --> C
-    C --> N{Does the question need data?}
-    N -->|No| R[Plain-English reply or refusal]
-    N -->|Yes| T[Local SDK tool: run_sql]
-    T --> L{Fewer than 3 SQL attempts?}
-    L -->|No| E[Return attempt-limit error]
+    C --> T{Choose a tool}
+    T --> M[describe_table: live Gold schema]
+    T --> S[sample_values: up to 20 Gold values]
+    T --> R[run_sql: Gold SELECT]
+    M --> DB[Read-only bounded database adapter]
+    S --> DB
+    R --> V[Parse and validate SQL]
+    V --> DB
+    DB --> G[Physical Gold tables only]
+    DB --> E[One-line summary plus rows or error]
     E --> C
-    L -->|Yes| V[agent/db.py: validate SQL]
-    V -->|Rejected| F[Return first-line error and attempts remaining]
-    V -->|Accepted| DB[Postgres: read-only transaction]
-    DB -->|Database error| F
-    F --> C
-    C -->|Correct SQL within limits| T
-    DB --> J[Fetch at most 100 rows; serialize values]
-    J --> C
-    J --> S[Capture executed SQL, rows and tool steps]
-    C --> R
-    R --> O[Final Answer: text, SQL, rows, steps, usage]
-    S --> O
+    C -->|Inspect, query, or correct SQL| T
+    C --> O[Final plain-English Answer]
+    DB --> H[Captured tool steps and selected SQL/rows]
+    H --> O
+    C --> U[SDK messages and usage]
+    U --> O
 ```
 
 ## Modules
 
 | Module | Responsibility |
 |---|---|
-| `agent/prompts.py` | Loads warehouse documents at import time, wraps them in XML tags, and defines domain, query and answer rules. |
-| `agent/answer.py` | Creates the SDK client, registers the local tool, consumes assistant/result messages, and yields a final `Answer`. |
-| `agent/tools.py` | Creates a per-question `run_sql` tool with an isolated attempt counter; captures successful SQL/results and all tool steps. |
-| `agent/db.py` | Validates SQL, connects with `DATABASE_URL`, executes a bounded read-only query, and converts rows to JSON-friendly dictionaries. |
-| `agent/reply.py` | Retains the Day 2 `SqlReply` model for reference; not used by the Day 3 tool flow. |
-| `app/contract.py` | Defines the `Answer`, `Step` and `Usage` data contracts returned by the agent. |
+| `agent/prompts.py` | Loads business rules/metrics, not static schema; instructs live discovery, Gold-only access and SQL-based calculations. |
+| `agent/answer.py` | Registers all three tools, runs one SDK session, captures emitted messages and final usage, and yields `Answer`. |
+| `agent/tools.py` | Defines read-only MCP tools, per-question call/failure controls, summaries and activity capture. |
+| `agent/db.py` | Live physical-table discovery, safe sampling, SQL validation, Gold-only execution, timeouts and serialization. |
+| `agent/messages.py` | Serializes all SDK-emitted message/block fields without adding duplicate tool steps. |
+| `agent/reply.py` | Legacy structured SQL reply model; unused by this tool flow. |
+| `app/contract.py` | Existing backend response contract; unchanged. |
 
-## SDK configuration and session lifecycle
+## Three in-process MCP tools
 
-- `tools=[]` removes built-in tools. Only `mcp__warehouse__run_sql` is explicitly allowed.
-- `create_sdk_mcp_server` hosts the tool **in this Python process**. This is the SDK's local tool mechanism, not a separately deployed MCP service.
-- `ClaudeSDKClient` supplies the bidirectional connection needed for local tool calls and results.
-- Each question gets a new client and tool counter. Tool results and corrected queries remain in the same SDK session automatically; no manual two-pass loop or `resume` call is needed.
-- Cross-question chat memory/session resumption is not implemented.
-- `output_format=None`: SQL travels in tool arguments; the final assistant response is plain text.
-- `setting_sources=[]` and `strict_mcp_config=True` prevent loading local settings or unrelated MCP servers.
-- `permission_mode="dontAsk"` denies tools that have not been explicitly allowed.
+- `describe_table()` lists accessible physical Gold tables.
+- `describe_table(table="gold.fact_sales")` returns live non-personal column names and PostgreSQL types.
+- `sample_values(table="gold.dim_item", column="department")` returns at most 20 distinct non-null values.
+- `run_sql(sql="...")` returns at most 100 rows from a single read-only Gold SELECT.
 
-## Query execution and limits
+Every output, including errors, starts with a readable one-line summary followed by a JSON payload.
+Typed inputs include parameter descriptions; the optional `table` input uses explicit JSON Schema.
+All tools advertise read-only, non-destructive, idempotent and closed-world MCP annotations.
+The SDK validates input shape; the adapter independently checks identifiers, relations and SQL.
 
-1. The tool permits at most **three total execution attempts**, including the initial attempt. Validation failures also consume an attempt.
-2. SQLGlot parses PostgreSQL SQL. Validation permits a single SELECT (including read-only CTEs and set operations), documented schema-qualified relations, and an allowlist of reporting functions. It rejects writes, SELECT INTO, row locks, personal customer columns and customer wildcard projections.
-3. `DATABASE_URL` must identify a least-privilege read-only role. Every connection also starts a read-only transaction; validation is an additional guard, not a substitute for database permissions.
-4. Connection timeout is 5 seconds, statement timeout is 10 seconds, and lock timeout is 2 seconds. A server-side cursor fetches at most 100 rows. Aggregation must happen in SQL; the row cap does not limit all database computation.
-5. Decimal values become floats; dates, times and timestamps become ISO strings. Results at the row cap are marked as possibly truncated.
-6. PostgreSQL and validation errors are returned to Claude with only their first line and the remaining attempt count. Claude decides how to fix the query.
-7. The SDK has an eight-turn limit and a USD 0.50 budget per question. These bound orchestration even if Claude keeps calling after the SQL attempt limit.
+## Strict Gold data boundary
 
-## Answer grounding and observability
+Model-written SQL must reference at least one physical table in `gold`; all physical relations in
+the query, including nested queries, CTEs and set operations, must be schema-qualified Gold tables.
+Raw, staging, bronze, silver, ingestion, ETL and direct catalog queries are rejected.
 
-Claude is instructed to answer in one to three sentences using only returned numeric results, state the period, format money in Rs, and display percentages to one decimal place. SQL percentage columns use a `_pct` suffix and values out of 100.
+A fixed internal metadata query reads PostgreSQL's catalog solely to discover table/column
+definitions. It never supplies ingestion records or business metrics. It allows accessible
+ordinary/partitioned Gold tables, excludes views/materialized views/foreign tables, and excludes
+inheritance trees with non-Gold or foreign descendants. Thus a Gold view over raw data cannot
+bypass the data boundary. Physical tables are checked live before every execution.
 
-The latest successful business-data query and its rows are stored together in `Answer.sql` and `Answer.rows`. Supporting queries that only read `etl.load_runs` (including through CTEs), or reference no physical tables, cannot overwrite an existing business-data result. Until a business-data query succeeds, the latest successful supporting query is displayed instead. Mixed business/metadata queries count as business-data queries. Classification uses the parsed SQL, not model-provided labels. Every invocation and its returned data remain available in `Answer.steps` and are returned to Claude regardless of display selection. Final SDK token/cost usage is stored in `Answer.usage`. If all executed queries fail, the application returns a deterministic failure message rather than an unsupported numerical answer.
+The database owner remains responsible for publishing curated data in Gold: the application
+cannot determine historical data lineage from a table name or inspect how its rows were loaded.
 
-Answer grounding and semantic correctness remain prompt-driven: this implementation does not independently verify every sentence against the rows. Float conversion can also lose decimal precision; use decimal strings if exact monetary serialization becomes necessary.
+Customer `full_name`, `email` and `phone` columns are hidden from discovery and rejected in SQL
+and sampling. Wildcard projections and whole-row references are blocked; `COUNT(*)` is allowed.
+Identifier sampling uses psycopg's identifier quoting after live column validation.
 
-## Future external MCP migration
+Use a least-privilege, read-only database role with access only to approved Gold tables.
+The seeded role is granted Gold access, not ETL access; existing external role grants must be
+reviewed separately. Do not rerun the destructive seed script to migrate permissions.
 
-Keep `agent/db.py` as the database adapter. Move the tool wrapper into a separately hosted MCP server and replace the in-process server configuration with that server's transport. Preserve server-side query validation, attempt/rate controls, least-privilege credentials, timeouts and row limits. Remote tool-result capture will need SDK tool-message handling rather than the current shared `Answer` object.
+## Sessions, limits and multiple queries
+
+- Only the three registered warehouse tools are allowed; built-in file/shell/web tools are disabled.
+- Local settings and unrelated MCP servers are not loaded.
+- Each question has fresh tools, counters and `ClaudeSDKClient`; cross-question resumption is not implemented.
+- The SDK's bidirectional connection routes local tool calls/results automatically.
+- Final output is plain text; SQL travels in tool arguments.
+- At most **40 tool calls**, **5 SQL failures**, **32 model turns**, and **USD 0.50** per question.
+- Successful queries do not consume the SQL failure allowance. Discovery/sampling errors consume
+  tool calls but not SQL failures. Parallel calls are serialized to enforce these limits.
+- Errors return their first line plus remaining call/failure allowances, so Claude can repair SQL.
+- Final calculations across multiple inputs should use CTEs, subqueries or conditional aggregation:
+  PostgreSQL computes the consolidated answer rather than Claude doing cross-query arithmetic.
+
+`Answer.sql` and `Answer.rows` retain the latest successful `run_sql` result. Discovery and sampling
+never overwrite it. The prompt asks Claude to execute the final consolidated business query last.
+Earlier SQL/results remain in tool steps and SDK messages; results are not automatically merged.
+
+Schema-only responses are allowed after discovery. If SQL was attempted but no query succeeded,
+a deterministic failure replaces any unsupported final prose. Grounding of each sentence, completeness
+after partial failures and correct business semantics remain prompt-driven, not formally verified.
+
+## Relative dates and execution bounds
+
+Relative periods are anchored to the maximum transaction date in `gold.fact_sales` joined to
+`gold.dim_date`; "today" is the following day. This is explicitly the latest Gold transaction
+date, not a load timestamp or the machine clock. Empty Gold sales cannot resolve relative periods.
+The agent no longer accesses `etl.load_runs`.
+
+Each connection uses a read-only transaction, 5-second connect timeout, 10-second statement timeout,
+2-second lock timeout and `pg_catalog` search path. A server-side cursor fetches at most 100 rows;
+this caps returned data, not all database computation. Results at the cap are possibly truncated.
+Decimals become floats and date/time values become ISO strings; monetary float precision is a
+known serialization tradeoff.
+
+## Observability
+
+The tool wrapper records one `Step` per invocation, including rejected/exhausted calls, summaries,
+arguments and outputs. The existing `Step.full_output` is a 4,000-character preview.
+`Answer.messages` separately captures all messages emitted by `receive_response()` with full
+message/block fields, including tool uses/results where emitted by the SDK. This is the SDK-visible
+conversation, not hidden model reasoning. `Answer.usage` records final token/cost information.
 
 ## Tests
 
 ```bash
+uv sync --frozen
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-`tests/test_agent.py` covers SQL guards, serialization, bounded execution configuration, tool error recovery, attempt isolation and SDK response formatting without spending API credits. `tests/test_db_live.py` contains opt-in integration checks against the seeded warehouse; run them with `RUN_DB_INTEGRATION=1` and `DATABASE_URL` set to that warehouse's read-only connection URL. These checks exercise the tool-to-Postgres path without Claude authentication. Live chat checks additionally exercise the SDK-to-tool path when credentials are valid.
-
-### Verification in this implementation session
-
-- Automated tests pass, including successful data capture and deterministic failure after exhausted attempts.
-- Actual local Postgres/tool checks passed: database error followed by corrected SQL, July 2026 web net sales of Rs 15,393,938.80, a 100-row cap, ISO date conversion, and statement-timeout cancellation.
-- After credentials were refreshed, live localhost Claude-driven checks passed for July web sales, relative-month sales, department rankings, October regional sales, schema replies and unsupported requests. Follow-up load metadata originally overwrote business results in the panels; result selection now preserves the business query and rows while retaining supporting queries in the steps.
+- `tests/test_agent.py`: offline SQL guards, live-schema adapter mocks, sampling, annotations/input
+  schemas, multiple queries, independent failure/call budgets, concurrency, message capture and SDK options.
+- `tests/test_db_live.py`: opt-in real PostgreSQL discovery, sampling, error recovery, row cap and timeout.
+  Enable with `RUN_DB_INTEGRATION=1` and a Gold warehouse's read-only `DATABASE_URL`.
+- `tests/test_sdk_live.py`: opt-in real Claude + MCP + PostgreSQL recovery. The model deliberately
+  submits an invalid initial column, reads the actual database error, inspects live schema and writes
+  corrected SQL itself. The test never supplies corrected SQL or mocks the SDK/database.
+  Enable with `RUN_CLAUDE_INTEGRATION=1`, `DATABASE_URL`, and a valid Claude credential. This uses API credits.
