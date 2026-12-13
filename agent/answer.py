@@ -9,6 +9,7 @@ from claude_agent_sdk import (
 
 from agent.prompts import SYSTEM_PROMPT
 from agent.guards import audit, check_question
+from agent.privacy import sanitize
 from agent.messages import serialize
 from agent.tools import TOOL_NAMES, create_tools
 from app.contract import Answer, Usage
@@ -65,7 +66,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         async with ClaudeSDKClient(options=options) as client:
             await client.query(question)
             async for message in client.receive_response():
-                turn.messages.append(serialize(message))
+                turn.messages.append(sanitize(serialize(message)))
                 if isinstance(message, AssistantMessage):
                     if message.error:
                         failed = True
@@ -77,7 +78,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
                     completed = True
                     failed = failed or message.is_error
                     if message.is_error:
-                        print(f"Claude result error ({message.subtype}): {message.errors}", flush=True)
+                        print(f"Claude result error ({message.subtype})", flush=True)
                     if message.result:
                         text = message.result
                     turn.usage = Usage(
@@ -86,7 +87,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
                         cost_usd=(message.total_cost_usd or 0.0) + gate.cost_usd,
                     )
     except Exception as exc:  # show a readable reply instead of crashing the chat
-        print(f"Claude request failed: {exc!r}", flush=True)
+        print(f"Claude request failed: {type(exc).__name__}", flush=True)
         failed = True
 
     if authentication_failed:
@@ -101,4 +102,4 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         turn.text = "Please choose one of the options below so I can query the right measure and period."
     if turn.usage is None:
         turn.usage = Usage(cost_usd=gate.cost_usd)
-    yield turn
+    yield Answer.model_validate(sanitize(turn.model_dump()))

@@ -12,11 +12,12 @@ from psycopg import sql as pg_sql
 from psycopg.rows import dict_row
 from sqlglot import exp
 from sqlglot.optimizer.scope import traverse_scope
+from agent.privacy import PRIVATE_KEYS
 
 ROW_LIMIT = 100
 STATEMENT_TIMEOUT_MS = 10_000
 SAMPLE_LIMIT = 20
-PERSONAL_COLUMNS = {"full_name", "email", "phone"}
+PERSONAL_COLUMNS = set(PRIVATE_KEYS)
 IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*\Z")
 SAFE_FUNCTIONS = {
     "ABS", "AND", "AVG", "CASE", "CAST", "CEIL", "COALESCE", "CONCAT", "COUNT", "CURRENT_DATE",

@@ -9,6 +9,7 @@ from snowflake.connector.errors import Error as SnowflakeError
 from claude_agent_sdk import ToolAnnotations, create_sdk_mcp_server, tool
 
 from agent import db
+from agent.privacy import redact_text, sanitize
 from app.contract import Answer, Step
 
 MAX_TOOL_CALLS = 40
@@ -35,8 +36,9 @@ def create_tools(turn: Answer):
         nonlocal calls, sql_failures
         # Serialize tool activity so parallel model calls cannot exceed budgets.
         async with lock:
-            step = Step(tool=name, input=args.get("sql") or ", ".join(args.values()),
-                        full_input=args)
+            safe_args = sanitize(args)
+            step = Step(tool=name, input=safe_args.get("sql") or ", ".join(safe_args.values()),
+                        full_input=safe_args)
             turn.steps.append(step)
             try:
                 if turn.choices:
@@ -53,7 +55,7 @@ def create_tools(turn: Answer):
                         sql_failures += 1
                     raise
             except (psycopg.Error, SnowflakeError, ValueError) as exc:
-                summary = (str(exc).splitlines() or [type(exc).__name__])[0]
+                summary = redact_text((str(exc).splitlines() or [type(exc).__name__])[0])
                 payload = {
                     "error": summary,
                     "sql_failures_remaining": max(0, MAX_SQL_FAILURES - sql_failures),
@@ -62,8 +64,9 @@ def create_tools(turn: Answer):
                 step.done(summary, output=payload, ok=False)
                 return _response(summary, payload, error=True)
 
+            result = sanitize(result)
             if name == "run SQL":
-                turn.sql, turn.rows = args["sql"], result
+                turn.sql, turn.rows = safe_args["sql"], result
                 payload = {"rows": result, "row_limit": db.ROW_LIMIT,
                            "possibly_truncated": len(result) == db.ROW_LIMIT}
                 summary = f"Returned {len(result)} rows from Gold"
@@ -129,6 +132,7 @@ def create_tools(turn: Answer):
     )
     async def ask_user(args):
         nonlocal calls
+        args = sanitize(args)
         async with lock:
             if calls >= MAX_TOOL_CALLS:
                 return _response("Tool call limit reached", {}, error=True)
