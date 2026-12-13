@@ -207,3 +207,19 @@ def run(sql: str) -> list[dict]:
         with conn.cursor(name="agent_rows") as cursor:
             cursor.execute(sql)
             return [_json_value(row) for row in cursor.fetchmany(ROW_LIMIT)]
+
+
+def data_revision():
+    """Fixed internal curated-data fingerprint; never exposed as answer rows."""
+    if backend() == "snowflake":
+        from agent.snowflake_db import data_revision as snowflake_revision
+        return snowflake_revision()
+    with _connection() as conn:
+        result = []
+        for name in sorted(_catalog(conn)):
+            query = pg_sql.SQL(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(hashtextextended(t::text, 0)::numeric), 0) AS fingerprint "
+                "FROM {} AS t"
+            ).format(pg_sql.Identifier("gold", name))
+            result.append({"name": name, **_json_value(conn.execute(query).fetchone())})
+        return result

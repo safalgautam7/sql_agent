@@ -2,6 +2,7 @@
 
 import json
 import unittest
+import tempfile
 from datetime import date, datetime, time
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
@@ -279,9 +280,41 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
 class AnswerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        environment = patch.dict("os.environ", {"AGENT_STATE_DIR": state.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+        revision = patch("agent.answer.db.data_revision", return_value="fixture-v1")
+        revision.start()
+        self.addCleanup(revision.stop)
         gate = patch("agent.answer.check_question", new=AsyncMock(return_value=GuardResult()))
         gate.start()
         self.addCleanup(gate.stop)
+
+    async def test_session_resumption_revision_reset_and_ownership(self):
+        from agent import session
+        observed = []
+        class Client:
+            def __init__(self, options): observed.append(options.resume)
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def query(self, question): pass
+            async def receive_response(self): yield result_message()
+        with patch("agent.answer._check_credentials", return_value=True), \
+                patch("agent.answer.ClaudeSDKClient", Client):
+            [turn async for turn in answer("Count", "resume", "owner")]
+            [turn async for turn in answer("Same store", "resume", "owner")]
+            self.assertEqual(observed, [None, "test"])
+            with patch("agent.answer.db.data_revision", return_value="changed"):
+                turns = [turn async for turn in answer("Count", "resume", "owner")]
+            self.assertIsNone(observed[-1])
+            self.assertIn("starts fresh", turns[-1].text)
+            before = len(observed)
+            turns = [turn async for turn in answer("Count", "resume", "intruder")]
+            self.assertEqual(turns[-1].blocked, "Chat unavailable")
+            self.assertEqual(len(observed), before)
+            self.assertEqual(session.load("resume", "owner")["sdk_id"], "test")
 
     async def test_data_and_failed_query_answers(self):
         class Client:

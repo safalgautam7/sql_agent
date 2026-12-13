@@ -104,3 +104,19 @@ def run(sql, tables):
         if not {name.upper() for name in tables} <= catalog.keys():
             raise ValueError("Only accessible physical Gold tables are allowed, not views.")
         return _rows(conn, sql, limit=db.ROW_LIMIT)
+
+
+def data_revision():
+    """Internal Gold-only fingerprint for cache invalidation, never business evidence.
+
+    HASH_AGG detects updates/deletes as well as inserts. It is not cryptographic;
+    WAREHOUSE_DATA_VERSION can force invalidation after an approved publication.
+    """
+    with connection() as conn:
+        tables = _catalog(conn)
+        if not tables:
+            raise ValueError("No accessible physical tables in the configured Gold schema.")
+        schema = _identifier(os.environ["SNOWFLAKE_SCHEMA"])
+        queries = [f"SELECT '{name}' AS name, COUNT(*) AS n, HASH_AGG(*) AS fingerprint "
+                   f"FROM {schema}.{_identifier(name)}" for name in tables]
+        return _rows(conn, " UNION ALL ".join(queries))

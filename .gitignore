@@ -3,6 +3,9 @@
 __pycache__/
 .pytest_cache/
 .sessions.json
+*.sqlite3
+*.sqlite3-*
+.decisions.jsonl
 .home/
 
 

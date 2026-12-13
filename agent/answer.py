@@ -1,5 +1,6 @@
 """Answer one question from the chat with Claude."""
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 
@@ -11,6 +12,7 @@ from agent.prompts import SYSTEM_PROMPT
 from agent.guards import audit, check_question
 from agent.privacy import sanitize
 from agent.reporting import REPORT_WRITER, record_delegation
+from agent import db, session
 from agent.messages import serialize
 from agent.tools import TOOL_NAMES, create_tools
 from app.contract import Answer, Usage
@@ -30,6 +32,20 @@ def _check_credentials() -> bool:
         
 
 async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer]:
+    if not chat_id.strip() or not user.strip() or len(chat_id) > 200 or len(user) > 200:
+        yield Answer(text="Invalid chat identity. Start a new chat.", blocked="Invalid chat identity")
+        return
+    try:
+        async with session.chat_lock(chat_id):
+            async for turn in _answer_locked(question, chat_id, user):
+                yield turn
+    except session.NotOwner:
+        yield Answer(text="Chat unavailable. Start a new chat.", blocked="Chat unavailable")
+    except session.Busy:
+        yield Answer(text="This chat is busy. Please wait for the current answer.", blocked="Chat busy")
+
+
+async def _answer_locked(question, chat_id, user):
     """Let Claude query through the local tool and answer from warehouse rows."""
     turn = Answer()
     if not _check_credentials():
@@ -37,11 +53,21 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
                           "CLAUDE_CODE_OAUTH_TOKEN in `.env`.")
         return
 
+    saved = session.load(chat_id, user)
     gate = await check_question(question)
     audit("question", question, gate.reason)
     if gate.reason:
         yield Answer(blocked=gate.reason, text=gate.reason, usage=Usage(cost_usd=gate.cost_usd))
         return
+
+    try:
+        revision = session.revision(await asyncio.to_thread(db.data_revision), SYSTEM_PROMPT)
+    except Exception as exc:
+        print(f"Warehouse revision check failed: {type(exc).__name__}", flush=True)
+        yield Answer(text="The warehouse is unavailable; I cannot verify fresh data.", usage=Usage(cost_usd=gate.cost_usd))
+        return
+    resume = saved["sdk_id"] if saved and saved["revision"] == revision else None
+    notice = bool(saved and saved["revision"] != revision)
 
     options = ClaudeAgentOptions(
         system_prompt=SYSTEM_PROMPT,
@@ -57,6 +83,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         max_turns=MAX_TURNS,
         output_format=None,
         env={"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"},
+        resume=resume,
     )
 
     failed = False
@@ -64,6 +91,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
     completed = False
     text = ""
     pending = {}
+    sdk_id = None
     try:
         # SDK-hosted tools need the client's bidirectional control connection.
         # One session contains query calls, returned rows/errors and the final reply.
@@ -80,6 +108,7 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
                     # Replace planning text with the latest assistant response.
                     text = "".join(b.text for b in message.content if isinstance(b, TextBlock))
                 elif isinstance(message, ResultMessage):
+                    sdk_id = message.session_id
                     completed = True
                     failed = failed or message.is_error
                     if message.is_error:
@@ -109,4 +138,10 @@ async def answer(question: str, chat_id: str, user: str) -> AsyncIterator[Answer
         turn.text = "Please choose one of the options below so I can query the right measure and period."
     if turn.usage is None:
         turn.usage = Usage(cost_usd=gate.cost_usd)
+    if completed and not failed and sdk_id and not pending:
+        session.save(chat_id, user, revision, sdk_id, turn.usage.cost_usd)
+    else:
+        session.invalidate(chat_id, user)
+    if notice:
+        turn.text = "The warehouse or assistant configuration changed; this answer starts fresh.\n\n" + turn.text
     yield Answer.model_validate(sanitize(turn.model_dump()))

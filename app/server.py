@@ -3,9 +3,10 @@
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from app.identity import COOKIE, browser_owner
 
 from agent.answer import answer
 
@@ -16,9 +17,9 @@ app = FastAPI(title="Retail agent")
 
 
 class Question(BaseModel):
-    question: str
-    chat_id: str
-    user: str
+    question: str = Field(min_length=1, max_length=8000)
+    chat_id: str = Field(min_length=1, max_length=200)
+    user: str = ""  # compatibility only; never used to establish browser ownership
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -28,13 +29,17 @@ def page() -> str:
 
 
 @app.post("/api/ask")
-async def ask(body: Question) -> StreamingResponse:
+async def ask(body: Question, request: Request) -> StreamingResponse:
+    owner, cookie = browser_owner(request.cookies.get(COOKIE))
     async def events():
-        async for snapshot in answer(body.question, body.chat_id, body.user):
+        async for snapshot in answer(body.question, body.chat_id, owner):
             yield f"data: {snapshot.model_dump_json()}\n\n"
         yield "event: done\ndata: {}\n\n"
 
-    return StreamingResponse(events(), media_type="text/event-stream")
+    response = StreamingResponse(events(), media_type="text/event-stream")
+    response.set_cookie(COOKIE, cookie, httponly=True, samesite="strict",
+                        secure=request.url.scheme == "https", max_age=60 * 60 * 24 * 30)
+    return response
 
 
 if LIVE_RELOAD:
